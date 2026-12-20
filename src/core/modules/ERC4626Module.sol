@@ -453,12 +453,14 @@ contract ERC4626Module {
         uint256 targetAssets
     );
 
-    /// @dev Deterministic liquidity pull: hot → warm → strategy
+    /// @dev Deterministic liquidity pull: hot → warm → strategy. Cash reserved for funded claims does not
+    ///      count as liquidity: the pull goes on until `assets` are covered on top of it.
     function _forcePullAllLiquidity(
         address assetAddr,
-        uint256 target,
+        uint256 assets,
         CoreStorage.Layout storage core
     ) internal {
+        uint256 target = assets + EpochQueueStorage.layout().reservedForClaims;
         uint256 hot = IERC20(assetAddr).balanceOf(address(this));
         if (hot >= target) return;
 
@@ -505,28 +507,33 @@ contract ERC4626Module {
         }
     }
 
-    /// @dev Source liquidity with user plan for force withdraw
+    /// @dev Source liquidity with user plan for force withdraw. Cash reserved for funded claims does not count
+    ///      as liquidity: the plan has to cover `assets` on top of it. Without a plan nothing is redeemed, and a
+    ///      shortfall of free cash alone is left to the caller's check.
     function _sourceLiquidityForForceWithdraw(
         address assetAddr,
         uint256 assets,
         IStrategyRouter.Pull[] calldata plan,
         CoreStorage.Layout storage core
     ) internal {
+        uint256 target =
+            assets + EpochQueueStorage.layout().reservedForClaims;
         uint256 hot = IERC20(assetAddr).balanceOf(address(this));
 
-        if (hot >= assets) return;
+        if (hot >= target) return;
 
-        uint256 needed = assets - hot;
+        uint256 needed = target - hot;
 
         IBufferManager bm = core.bufferManager;
         if (address(bm) != address(0)) {
             try bm.refill(needed) {
                 hot = IERC20(assetAddr).balanceOf(address(this));
-                if (hot >= assets) return;
-                needed = assets - hot;
+                if (hot >= target) return;
+                needed = target - hot;
             } catch {}
         }
 
+        if (plan.length == 0 && hot >= assets) return;
         _validateAndExecutePlan(plan, needed, core);
 
         hot = IERC20(assetAddr).balanceOf(address(this));
@@ -565,16 +572,14 @@ contract ERC4626Module {
         }
     }
 
-    /// @dev Redeems what the exit needs while the router's batch cooldown is open: `needed` plus the cash
-    ///      reserved for funded claims, which the exit may not spend. Only the part of the plan that covers it
+    /// @dev Redeems `needed` while the router's batch cooldown is open. Only the part of the plan that covers it
     ///      runs, leg by leg in the caller's order, and no leg is trimmed to less than the smallest ask.
     function _redeemInsideCooldown(
         IStrategyRouter r,
         IStrategyRouter.Pull[] calldata plan,
         uint256 needed
     ) private {
-        uint256 required = needed + EpochQueueStorage.layout().reservedForClaims;
-        uint256 remaining = ExitRedeemLib.askFor(required, _asset());
+        uint256 remaining = ExitRedeemLib.askFor(needed, _asset());
         uint256 minAsk = ExitRedeemLib.minAsk(_asset());
         IStrategyRouter.Pull[] memory legs = new IStrategyRouter.Pull[](plan.length);
         uint256 count;
@@ -586,7 +591,7 @@ contract ERC4626Module {
         }
         assembly { mstore(legs, count) }
 
-        try IRouterExitRedeem(address(r)).executeExitRedeem(legs, required) {}
+        try IRouterExitRedeem(address(r)).executeExitRedeem(legs, needed) {}
         catch (bytes memory reason) {
             _bubbleCritical(reason);
         }

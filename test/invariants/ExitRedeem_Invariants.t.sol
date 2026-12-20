@@ -13,6 +13,7 @@ import {StrategyRouter} from "../../src/core/modules/StrategyRouter.sol";
 import {ERC20Mock} from "../../src/mocks/ERC20Mock.sol";
 import {IStrategyRouter} from "../../src/interfaces/IStrategyRouter.sol";
 import {CoreHarness} from "../helpers/CoreHarness.sol";
+import {LossyStrategyStub} from "../helpers/RouterGuardStubs.sol";
 import {TwoStrategyFixture} from "../helpers/TwoStrategyFixture.sol";
 
 /// @title ExitRedeemHandler
@@ -29,6 +30,7 @@ contract ExitRedeemHandler is CommonBase, StdCheats, StdUtils {
 
     uint256 public partialFundings;
     uint256 public oversizedExits;
+    uint256 public refusedExits;
     uint256 public unfundedInsideTheCooldown;
     uint256 public fundedInsideTheCooldown;
     uint256 public withdrawnInsideTheCooldown;
@@ -66,6 +68,13 @@ contract ExitRedeemHandler is CommonBase, StdCheats, StdUtils {
         buffer.refreshWarmNav();
     }
 
+    function setSlippage(uint256 lossBps) external {
+        lossBps = bound(lossBps, 0, 49);
+        for (uint256 i; i < 2; ++i) {
+            LossyStrategyStub(strategies[i]).setLossBps(lossBps);
+        }
+    }
+
     function setTargetEnabled(bool on) external {
         vm.prank(router.owner());
         router.toggle(strategies[1], on);
@@ -85,6 +94,11 @@ contract ExitRedeemHandler is CommonBase, StdCheats, StdUtils {
     function realize(uint256 amount) external {
         try LiquidityOpsModule(address(vault))
             .realizeForReserveAndOps(bound(amount, 1, 50_000e6)) {}
+            catch {}
+    }
+
+    function realizeForQueue(uint256 amount) external {
+        try LiquidityOpsModule(address(vault)).realizeForQueue(bound(amount, 1, 50_000e6)) {}
             catch {}
     }
 
@@ -118,7 +132,7 @@ contract ExitRedeemHandler is CommonBase, StdCheats, StdUtils {
         if (current == 0) return;
         epochId = bound(epochId, 0, current - 1);
         uint256 last = _queue().nextClaimIdForEpoch(epochId);
-        for (uint256 id = 1; id < last; ++id) {
+        for (uint256 id = 1; id <= last; ++id) {
             vm.prank(user);
             try _queue().claimEpochAssets(epochId, id) {} catch {}
         }
@@ -128,8 +142,9 @@ contract ExitRedeemHandler is CommonBase, StdCheats, StdUtils {
         uint256 most = vault.convertToAssets(vault.balanceOf(user)) / 2;
         if (most < 2e6) return;
         assets = bound(assets, 1e6, most);
+        uint256 due = assets + _queue().reservedForClaims();
+        uint256 asked = due * 102 / 100 + bound(oversize, 0, assets);
         IStrategyRouter.Pull[] memory plan = new IStrategyRouter.Pull[](2);
-        uint256 asked = assets + bound(oversize, 0, assets) + _queue().reservedForClaims();
         for (uint256 i; i < 2; ++i) {
             uint256 held = usdc.balanceOf(strategies[i]);
             plan[i] =
@@ -138,9 +153,7 @@ contract ExitRedeemHandler is CommonBase, StdCheats, StdUtils {
         bool inside = _insideCooldown();
         uint256 before = inStrategies();
         uint256 hot = usdc.balanceOf(address(vault));
-        uint256 needed = assets + _queue().reservedForClaims() > hot
-            ? assets + _queue().reservedForClaims() - hot
-            : 0;
+        uint256 needed = due > hot ? due - hot : 0;
 
         vm.prank(user);
         try ERC4626Module(address(vault))
@@ -148,7 +161,11 @@ contract ExitRedeemHandler is CommonBase, StdCheats, StdUtils {
             if (!inside) return;
             ++withdrawnInsideTheCooldown;
             if (before - inStrategies() > needed + needed / 200 + 2e4) ++oversizedExits;
-        } catch {}
+        } catch {
+            if (router.isStrategyEnabled(strategies[1]) && before >= needed * 102 / 100) {
+                ++refusedExits;
+            }
+        }
     }
 }
 
@@ -163,15 +180,43 @@ contract ExitRedeem_Invariants is TwoStrategyFixture {
         vault.setModule(ERC4626Module.forceWithdraw.selector, address(vault.erc4626Module()), 0);
         vm.prank(address(strategy));
         usdc.transfer(address(target), MOVE);
+        bytes memory lossy = address(new LossyStrategyStub(address(usdc))).code;
+        vm.etch(address(strategy), lossy);
+        vm.etch(address(target), lossy);
+        LossyStrategyStub(address(strategy)).setLossUnits(0);
+        LossyStrategyStub(address(target)).setLossUnits(0);
         handler = new ExitRedeemHandler(
             vault, buffer, router, usdc, alice, [address(strategy), address(target)]
         );
+        handler.setSlippage(0);
         supply = _accounted();
         targetContract(address(handler));
     }
 
+    function test_theHandler_reachesTheExitsInsideTheCooldown() public {
+        handler.setSlippage(40);
+        handler.requestAndClose(200_000e6);
+        handler.realizeForQueue(1e6);
+        handler.fund();
+        assertEq(handler.fundedInsideTheCooldown(), 1, "an epoch is funded");
+        handler.forceWithdraw(300_000e6, 0);
+        assertEq(handler.withdrawnInsideTheCooldown(), 1, "a force exit is paid");
+        uint256 claimable = usdc.balanceOf(alice);
+        handler.claim(0);
+        assertGt(usdc.balanceOf(alice), claimable, "a claim is paid");
+
+        handler.requestAndClose(150_000e6);
+        handler.realizeForQueue(1e6);
+        handler.setTargetEnabled(false);
+        handler.moveBetweenStrategies(usdc.balanceOf(address(strategy)) - 5_000e6, true);
+        handler.fund();
+        assertEq(handler.unfundedInsideTheCooldown(), 1, "an epoch is left waiting");
+    }
+
     function _accounted() internal view returns (uint256) {
-        return _hot() + handler.inStrategies() + usdc.balanceOf(alice);
+        return
+            _hot() + handler.inStrategies() + usdc.balanceOf(alice)
+                + usdc.balanceOf(address(0xdead));
     }
 
     function invariant_fundingInsideTheCooldown_completesOrMovesNothing() public view {
@@ -180,6 +225,10 @@ contract ExitRedeem_Invariants is TwoStrategyFixture {
 
     function invariant_forceWithdrawInsideTheCooldown_takesOnlyItsNeed() public view {
         assertEq(handler.oversizedExits(), 0);
+    }
+
+    function invariant_aForceWithdrawWithAFullPlan_isNeverRefused() public view {
+        assertEq(handler.refusedExits(), 0);
     }
 
     function invariant_assetsAreConserved_andReservedClaimsCovered() public view {
