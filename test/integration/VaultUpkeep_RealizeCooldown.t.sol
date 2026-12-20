@@ -60,4 +60,19 @@ contract VaultUpkeep_RealizeCooldown is VaultUpkeepFixture {
         assertEq(upkeep.consecutiveFailures(), 0);
         assertEq(usdc.balanceOf(address(vault)), OPS_TARGET, "the ops reserve is back at target");
     }
+
+    function test_batchLandingBeforeTheRealize_isNotAFailure() public {
+        _startCooldown();
+        vm.warp(vm.getBlockTimestamp() + ROUTER_COOLDOWN);
+        buffer.refreshWarmNav();
+        (Op op, bytes memory data) = _proposed();
+        assertEq(uint8(op), uint8(Op.REALIZE));
+
+        _startCooldown();
+        upkeep.performUpkeep(data);
+
+        assertEq(upkeep.lastRealizeTs(), 0, "the realize did not run");
+        assertEq(upkeep.consecutiveFailures(), 0, "a cooldown revert is not a failure");
+        assertEq(upkeep.failureCountByOp(Op.REALIZE), 1, "still counted");
+    }
 }

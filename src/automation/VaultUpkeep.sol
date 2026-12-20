@@ -8,6 +8,7 @@ import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
 import { IFixedMaturityModule } from "../interfaces/IFixedMaturityModule.sol";
 import { VaultMode, VaultState } from "../core/storage/FixedMaturityStorage.sol";
 import { FixedMaturityAutomationDisabledForMode } from "../core/libraries/Errors.sol";
+import { StrategyRouter } from "../core/modules/StrategyRouter.sol";
 
 /// @notice Minimal interface for CoreVault + EpochedQueueModule (epoch-model queue)
 interface ICoreVault {
@@ -432,9 +433,12 @@ contract VaultUpkeep is AutomationCompatibleInterface, Ownable {
         if (op == Op.REALIZE) {
             uint256 maxAmount = (arg == 0) ? DEFAULT_MAX_REALIZE : arg;
             bool success;
+            bool routerCoolingDown;
             try core.realizeForReserveAndOps(maxAmount) {
                 success = true;
-            } catch {}
+            } catch (bytes memory reason) {
+                routerCoolingDown = bytes4(reason) == StrategyRouter.CooldownNotMet.selector;
+            }
             emit UpkeepPerformed(Op.REALIZE, maxAmount, success);
             if (success) {
                 lastRealizeTs = uint64(block.timestamp);
@@ -443,7 +447,8 @@ contract VaultUpkeep is AutomationCompatibleInterface, Ownable {
                 _recordSuccess();
             } else {
                 failureCountByOp[Op.REALIZE]++;
-                _recordRealFailure();
+                // A batch landed between checkUpkeep and this call; the cooldown ends by itself.
+                if (!routerCoolingDown) _recordRealFailure();
             }
             return;
         }
