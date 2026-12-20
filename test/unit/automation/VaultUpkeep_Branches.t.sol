@@ -205,4 +205,76 @@ contract VaultUpkeep_Branches is Test {
         assertEq(upkeep.lastRealizeTs(), START);
         assertEq(upkeep.lastAction(), 2);
     }
+
+    function _failDeploys(uint256 count) internal {
+        core.setDeployRevert(abi.encodeWithSignature("Error(string)", "deploy failed"));
+        for (uint256 i; i < count; ++i) {
+            _perform(Op.DEPLOY);
+        }
+    }
+
+    function test_backoff_appliesToEverythingButEpochFundAndClose() public {
+        core.setEpochs(1, 2);
+        core.setCanClose(true, 1);
+        core.setPendingExits(upkeep.reconcileHighThreshold() + 1);
+        core.setCanCrystallize(true);
+        buffer.setCanRebalance(true);
+        core.setCanRebalanceStrategies(true);
+        _failDeploys(upkeep.failureThreshold());
+
+        _assertProposed(Op.EPOCH_FUND, "funding runs during the backoff");
+        core.setEpochs(2, 2);
+        _assertProposed(Op.EPOCH_CLOSE, "closing runs during the backoff");
+        core.setCanClose(false, 0);
+        _assertProposed(Op.NONE, "everything else waits");
+
+        vm.warp(START + upkeep.failureBackoffSeconds());
+        _assertProposed(Op.RECONCILE, "and resumes when the backoff ends");
+    }
+
+    function testFuzz_epochOps_doNotDependOnTheFailures(
+        uint256 failures,
+        uint256 elapsed,
+        bool awaitingFunding,
+        uint256 claims
+    ) public {
+        _failDeploys(bound(failures, 0, 300));
+        vm.warp(START + bound(elapsed, 0, 2 days));
+        core.setEpochs(awaitingFunding ? 1 : 2, 2);
+        core.setCanClose(true, bound(claims, 1, 1000));
+
+        _assertProposed(awaitingFunding ? Op.EPOCH_FUND : Op.EPOCH_CLOSE, "epoch work comes first");
+    }
+
+    function test_failureCount_stopsAtItsMaximum() public {
+        _failDeploys(uint256(type(uint8).max) + 5);
+        assertEq(upkeep.consecutiveFailures(), type(uint8).max);
+        _perform(Op.REALIZE);
+        assertEq(upkeep.consecutiveFailures(), 0, "a success still clears it");
+    }
+
+    function test_stalledEpochFund_comesRightAfterTheBufferRebalance() public {
+        core.setEpochs(1, 2);
+        core.setCanClose(true, 1);
+        core.setPendingExits(1);
+        core.setCanCrystallize(true);
+        buffer.setCanRebalance(true);
+        core.setCanRebalanceStrategies(true);
+        core.setCanDeploy(true);
+        core.setGap(GAP);
+        upkeep.performUpkeep(abi.encode(Op.EPOCH_FUND, uint256(1)));
+        assertEq(upkeep.epochFundStallCount(), 1);
+
+        _assertProposed(Op.EPOCH_CLOSE, "the next epoch can close");
+        core.setCanClose(false, 0);
+        _assertProposed(Op.RECONCILE, "then pending exits");
+        core.setPendingExits(0);
+        _assertProposed(Op.CRYSTALLIZE, "then crystallize");
+        core.setCanCrystallize(false);
+        _assertProposed(Op.REBALANCE, "then the buffer");
+        buffer.setCanRebalance(false);
+        _assertProposed(Op.EPOCH_FUND, "then funding, before the strategies, deploy and realize");
+        _failDeploys(upkeep.failureThreshold());
+        _assertProposed(Op.EPOCH_FUND, "also during the backoff");
+    }
 }
