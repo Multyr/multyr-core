@@ -8,6 +8,7 @@ import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
 import { IFixedMaturityModule } from "../interfaces/IFixedMaturityModule.sol";
 import { VaultMode, VaultState } from "../core/storage/FixedMaturityStorage.sol";
 import { FixedMaturityAutomationDisabledForMode } from "../core/libraries/Errors.sol";
+import { StrategyRouter } from "../core/modules/StrategyRouter.sol";
 
 /// @notice Minimal interface for CoreVault + EpochedQueueModule (epoch-model queue)
 interface ICoreVault {
@@ -74,7 +75,7 @@ error UnknownOp();
 ///     strategy-redeem liquidity waterfall internally, so a separate
 ///     keeper-triggered pre-settle realize step is redundant.
 ///   - REALIZE: uses canRealizeWithGap() (single call, no redundant totalAssets)
-///   - Failure backoff with configurable threshold
+///   - Failure backoff with configurable threshold; epoch funding and close neither wait for it nor feed it
 contract VaultUpkeep is AutomationCompatibleInterface, Ownable {
     ICoreVault public immutable core;
     IBufferManager public immutable bufferManager;
@@ -104,11 +105,10 @@ contract VaultUpkeep is AutomationCompatibleInterface, Ownable {
     // EPOCH_FUND stall backoff: fundEpoch() can legitimately no-op forever if
     // liquidity is short (deficit remains after its own warm-refill/strategy-
     // redeem waterfall). Without this, checkUpkeep's unconditional EPOCH_FUND
-    // priority starves CRYSTALLIZE/REBALANCE/DEPLOY/REALIZE/RECONCILE every
-    // single cycle -- including the DEPLOY/REALIZE ops that could actually
-    // free up the liquidity fundEpoch needs. Track whether the last attempt
-    // on the current target epoch made progress; once stalled past the
-    // threshold, yield priority for a cooldown window so other ops can run.
+    // priority starves EPOCH_CLOSE/RECONCILE/CRYSTALLIZE/REBALANCE every
+    // single cycle. Track whether the last attempt on the current target
+    // epoch made progress; once stalled past the threshold, yield priority
+    // for a cooldown window so those ops can run.
     uint256 public lastEpochFundTargetId = type(uint256).max;
     uint16  public epochFundStallCount;
     uint64  public lastEpochFundStallTs;
@@ -163,6 +163,7 @@ contract VaultUpkeep is AutomationCompatibleInterface, Ownable {
 
     // ═══════════════════════════════════════════════════════════════════════════════
     // checkUpkeep — deterministic priority: EPOCH_FUND > EPOCH_CLOSE > CRYSTALLIZE > REBALANCE > DEPLOY > REALIZE
+    // A stalled EPOCH_FUND comes right after REBALANCE.
     // ═══════════════════════════════════════════════════════════════════════════════
 
     function checkUpkeep(bytes calldata)
@@ -177,14 +178,12 @@ contract VaultUpkeep is AutomationCompatibleInterface, Ownable {
             if (_mode == VaultMode.FixedMaturity) return (false, bytes(""));
         } catch {}
 
-        // Failure backoff
-        if (consecutiveFailures >= failureThreshold
-            && block.timestamp < uint256(lastFailureTs) + uint256(failureBackoffSeconds)) {
-            return (false, bytes(""));
-        }
+        // Failure backoff: applies to every operation except EPOCH_FUND and EPOCH_CLOSE
+        bool inBackoff = consecutiveFailures >= failureThreshold
+            && block.timestamp < uint256(lastFailureTs) + uint256(failureBackoffSeconds);
 
         // PRIORITY MODE: if pending reconciliation backlog > threshold, force RECONCILE
-        {
+        if (!inBackoff) {
             uint256 pendingCount;
             try core.pendingExitCount() returns (uint256 c) { pendingCount = c; } catch {}
             if (pendingCount > reconcileHighThreshold) {
@@ -198,8 +197,11 @@ contract VaultUpkeep is AutomationCompatibleInterface, Ownable {
         // deficit/realize probe is needed here (unlike the old SETTLE path).
         // EXCEPT: if this exact epoch already stalled (funded() ran and made no
         // progress) past the threshold, yield priority for a cooldown window so
-        // CRYSTALLIZE/REBALANCE/DEPLOY/REALIZE/RECONCILE get a chance to run —
-        // one persistently-underfunded epoch must not livelock the whole keeper.
+        // EPOCH_CLOSE/RECONCILE/CRYSTALLIZE/REBALANCE get a chance to run — one
+        // persistently-underfunded epoch must not livelock them. It keeps its
+        // precedence over STRATEGY_REBALANCE, DEPLOY and REALIZE, which depend
+        // on the same router batch cooldown.
+        bytes memory yieldedFund;
         {
             uint256 oldestUnfunded;
             uint256 curEpoch;
@@ -209,10 +211,10 @@ contract VaultUpkeep is AutomationCompatibleInterface, Ownable {
                 bool stalled = oldestUnfunded == lastEpochFundTargetId
                     && epochFundStallCount >= epochFundStallThreshold
                     && block.timestamp < uint256(lastEpochFundStallTs) + uint256(epochFundStallBackoffSeconds);
-                if (!stalled) {
-                    return (true, abi.encode(Op.EPOCH_FUND, oldestUnfunded));
-                }
+                bytes memory fund = abi.encode(Op.EPOCH_FUND, oldestUnfunded);
+                if (!stalled) return (true, fund);
                 // Stalled and within backoff — fall through to lower priorities.
+                yieldedFund = fund;
             }
         }
 
@@ -231,6 +233,8 @@ contract VaultUpkeep is AutomationCompatibleInterface, Ownable {
                 // Empty epoch — nothing to close for. Fall through.
             }
         }
+
+        if (inBackoff) return (yieldedFund.length > 0, yieldedFund);
 
         // RECONCILE pending exits if any
         {
@@ -259,6 +263,8 @@ contract VaultUpkeep is AutomationCompatibleInterface, Ownable {
             }
         }
 
+        if (yieldedFund.length > 0) return (true, yieldedFund);
+
         // Priority 3.5: STRATEGY_REBALANCE (inter-strategy allocation, regime-aware cooldown)
         // Distinct from REBALANCE (buffer hot/warm). Only if 2+ eligible strategies.
         // V10: effective cooldown depends on regime (STABLE=24h, VOLATILE=12h, STRESS=4h safety-only).
@@ -273,14 +279,15 @@ contract VaultUpkeep is AutomationCompatibleInterface, Ownable {
 
         // Priority 4/5: DEPLOY vs REALIZE with fairness
         // Each has its own cooldown tracking (separate from StrategyRouter batch cooldown).
-        // Starvation guard: if REALIZE hasn't run for 2x cooldown, it gets priority.
+        // Starvation guard: if REALIZE hasn't run for 2x cooldown, it gets priority over
+        // DEPLOY. Both wait for the router batch cooldown.
         // Alternation: if both ready, last-action loser goes first.
         {
             bool batchOk = _isBatchCooldownElapsed();
 
             bool deployReady = batchOk && block.timestamp >= uint256(lastDeployTs) + uint256(deployRealizeCooldown);
             bool realizeReady = batchOk && block.timestamp >= uint256(lastRealizeTs) + uint256(deployRealizeCooldown);
-            bool realizeStarved = block.timestamp >= uint256(lastRealizeTs) + uint256(deployRealizeCooldown) * 2;
+            bool realizeStarved = batchOk && block.timestamp >= uint256(lastRealizeTs) + uint256(deployRealizeCooldown) * 2;
             bool lastWasDeploy = lastAction == 1;
 
             // Probe readiness
@@ -337,8 +344,8 @@ contract VaultUpkeep is AutomationCompatibleInterface, Ownable {
                 success = true;
             } catch {}
             emit UpkeepPerformed(Op.EPOCH_CLOSE, 0, success);
-            if (success) { failureCountByOp[Op.EPOCH_CLOSE] = 0; _recordSuccess(); }
-            else { failureCountByOp[Op.EPOCH_CLOSE]++; _recordRealFailure(); }
+            if (success) failureCountByOp[Op.EPOCH_CLOSE] = 0;
+            else failureCountByOp[Op.EPOCH_CLOSE]++;
             return;
         }
 
@@ -347,6 +354,7 @@ contract VaultUpkeep is AutomationCompatibleInterface, Ownable {
             // internally; a partial fund (deficit remains) is not a failure —
             // it's retried next cycle via oldestUnfundedEpochId(), which won't
             // have advanced past this epoch yet.
+            bool isTarget = _isEpochFundTarget(arg);
             bool success;
             try core.fundEpoch(arg) {
                 success = true;
@@ -359,29 +367,26 @@ contract VaultUpkeep is AutomationCompatibleInterface, Ownable {
             // would leave the counters untouched forever, checkUpkeep's
             // stalled-check could never become true, and EPOCH_FUND would keep
             // its unconditional priority — the exact livelock the backoff
-            // exists to break.
-            uint256 stillOldest = arg;
-            try core.oldestUnfundedEpochId() returns (uint256 id) { stillOldest = id; } catch {}
-            if (stillOldest == arg) {
-                if (lastEpochFundTargetId == arg) {
-                    epochFundStallCount++;
+            // exists to break. It follows the epoch checkUpkeep proposes.
+            if (isTarget) {
+                uint256 stillOldest = arg;
+                try core.oldestUnfundedEpochId() returns (uint256 id) { stillOldest = id; } catch {}
+                if (stillOldest == arg) {
+                    if (lastEpochFundTargetId == arg) {
+                        if (epochFundStallCount < type(uint16).max) epochFundStallCount++;
+                    } else {
+                        lastEpochFundTargetId = arg;
+                        epochFundStallCount = 1;
+                    }
+                    lastEpochFundStallTs = uint64(block.timestamp);
                 } else {
-                    lastEpochFundTargetId = arg;
-                    epochFundStallCount = 1;
+                    lastEpochFundTargetId = type(uint256).max;
+                    epochFundStallCount = 0;
                 }
-                lastEpochFundStallTs = uint64(block.timestamp);
-            } else {
-                lastEpochFundTargetId = type(uint256).max;
-                epochFundStallCount = 0;
             }
 
-            if (success) {
-                failureCountByOp[Op.EPOCH_FUND] = 0;
-                _recordSuccess();
-            } else {
-                failureCountByOp[Op.EPOCH_FUND]++;
-                _recordRealFailure();
-            }
+            if (success) failureCountByOp[Op.EPOCH_FUND] = 0;
+            else failureCountByOp[Op.EPOCH_FUND]++;
             return;
         }
 
@@ -431,9 +436,12 @@ contract VaultUpkeep is AutomationCompatibleInterface, Ownable {
         if (op == Op.REALIZE) {
             uint256 maxAmount = (arg == 0) ? DEFAULT_MAX_REALIZE : arg;
             bool success;
+            bool routerCoolingDown;
             try core.realizeForReserveAndOps(maxAmount) {
                 success = true;
-            } catch {}
+            } catch (bytes memory reason) {
+                routerCoolingDown = bytes4(reason) == StrategyRouter.CooldownNotMet.selector;
+            }
             emit UpkeepPerformed(Op.REALIZE, maxAmount, success);
             if (success) {
                 lastRealizeTs = uint64(block.timestamp);
@@ -442,7 +450,8 @@ contract VaultUpkeep is AutomationCompatibleInterface, Ownable {
                 _recordSuccess();
             } else {
                 failureCountByOp[Op.REALIZE]++;
-                _recordRealFailure();
+                // A batch landed between checkUpkeep and this call; the cooldown ends by itself.
+                if (!routerCoolingDown) _recordRealFailure();
             }
             return;
         }
@@ -487,7 +496,7 @@ contract VaultUpkeep is AutomationCompatibleInterface, Ownable {
     // ═══════════════════════════════════════════════════════════════════════════════
 
     function _recordRealFailure() internal {
-        consecutiveFailures++;
+        if (consecutiveFailures < type(uint8).max) consecutiveFailures++;
         lastFailureTs = uint64(block.timestamp);
         if (consecutiveFailures >= failureThreshold) {
             emit UpkeepBackoffEntered(consecutiveFailures);
@@ -568,6 +577,16 @@ contract VaultUpkeep is AutomationCompatibleInterface, Ownable {
         } catch {
             return uint256(strategyRebalanceCooldown);
         }
+    }
+
+    /// @dev True if `epochId` is the epoch checkUpkeep proposes for EPOCH_FUND: the oldest
+    ///      unfunded one, already closed. An unreadable id counts as 0, as in checkUpkeep.
+    function _isEpochFundTarget(uint256 epochId) internal view returns (bool) {
+        uint256 oldestUnfunded;
+        uint256 curEpoch;
+        try core.oldestUnfundedEpochId() returns (uint256 id) { oldestUnfunded = id; } catch {}
+        try core.currentEpochId() returns (uint256 id) { curEpoch = id; } catch {}
+        return epochId == oldestUnfunded && oldestUnfunded < curEpoch;
     }
 
     /// @dev Check StrategyRouter batch cooldown
