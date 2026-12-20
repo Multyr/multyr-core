@@ -2,7 +2,6 @@
 pragma solidity ^0.8.28;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {IERC4626} from "@openzeppelin/contracts/interfaces/IERC4626.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 
@@ -10,12 +9,15 @@ import {CoreStorage} from "../storage/CoreStorage.sol";
 import {FeeStorage} from "../storage/FeeStorage.sol";
 import {Events} from "../libraries/Events.sol";
 import {ExitEngineLib} from "../libraries/ExitEngineLib.sol";
+import {ExitRedeemLib} from "../libraries/ExitRedeemLib.sol";
+import {RevertClassifier} from "../libraries/RevertClassifier.sol";
 import {WithdrawalCapLib} from "../libraries/WithdrawalCapLib.sol";
 import {Percentage} from "../../libs/Percentage.sol";
 import {FixedPoint} from "../../libs/FixedPoint.sol";
 import {IParamsProvider} from "../../interfaces/IParamsProvider.sol";
 import {IBufferManager} from "../../interfaces/IBufferManager.sol";
 import {IStrategyRouter} from "../../interfaces/IStrategyRouter.sol";
+import {IRouterExitRedeem} from "../../interfaces/IRouterExitRedeem.sol";
 import {IIncentivesEngine} from "../../interfaces/IIncentivesEngine.sol";
 import {ICoreVault} from "../../interfaces/ICoreVault.sol";
 import {
@@ -183,6 +185,8 @@ contract EpochedQueueModule {
     error NotClaimOwner();
     error ReentrancyGuardLocked();
     error EpochAlreadyFunded();
+    /// @notice A redeem inside the router's batch cooldown did not fund the epoch; the call is undone.
+    error ExitRedeemDidNotFund();
     /// @notice grossAssets < totalOwed: new standard/instant requests revert (W-3).
     error VaultInsolvent();
     /// @notice A claim pays more than its epoch's earmark (the index recovered after funding) and
@@ -302,13 +306,7 @@ contract EpochedQueueModule {
 
     /// @notice fundEpoch() asks strategies for the deficit plus this many basis points (and 1 unit) to absorb
     ///         withdrawal slippage; 50 bps equals StrategyRouter's default loss cap.
-    uint256 public constant STRATEGY_REDEEM_BUFFER_BPS = 50;
-
-    /// @dev Minimum strategy pull: 0.01 underlying units, derived from asset decimals.
-    function _minStrategyRedeem() internal view returns (uint256) {
-        uint8 dec = IERC20Metadata(_asset()).decimals();
-        return dec >= 2 ? 10 ** (dec - 2) : 1;
-    }
+    uint256 public constant STRATEGY_REDEEM_BUFFER_BPS = ExitRedeemLib.BUFFER_BPS;
 
     // =========================================================================
     // REQUEST -- PRICE ONCE (P0-B)
@@ -566,6 +564,7 @@ contract EpochedQueueModule {
         address assetAddr = _asset();
         uint256 hot = IERC20(assetAddr).balanceOf(address(this));
         uint256 hotBefore = hot;
+        bool redeemedInsideCooldown;
 
         if (hot < neededHot) {
             uint256 deficit = neededHot - hot;
@@ -582,6 +581,8 @@ contract EpochedQueueModule {
                         emit Events.QueueWarmRefillFailed(epochId, pullWarm, reason);
                     }
                     hot = IERC20(assetAddr).balanceOf(address(this));
+                    gapNeeded = _scaledByIndex(unclaimed);
+                    neededHot = gapNeeded + otherReserved;
                     deficit = hot < neededHot ? neededHot - hot : 0;
                 }
             }
@@ -599,13 +600,17 @@ contract EpochedQueueModule {
                     // The ask also has a floor: the router's loss cap is a percentage, so on a tiny ask a single
                     // unit of rounding (25 asked, 24 returned = 4%) reads as a big loss and reverts the whole
                     // redeem, which would strand the last few units exactly like the bare-deficit ask does.
-                    uint256 ask = deficit + deficit * STRATEGY_REDEEM_BUFFER_BPS / 10_000 + 1;
-                    if (ask < _minStrategyRedeem()) ask = _minStrategyRedeem();
-                    IStrategyRouter.Pull[] memory plan = r.planRedeem(ask);
+                    IStrategyRouter.Pull[] memory plan =
+                        r.planRedeem(ExitRedeemLib.askFor(deficit, assetAddr));
                     if (plan.length > 0) {
                         try r.executeRedeemBatch(plan) returns (uint256 got, uint256) {
                             emit Events.RealizedForQueue(deficit, got);
-                        } catch {}
+                        } catch (bytes memory reason) {
+                            if (RevertClassifier.isBatchCooldown(reason)) {
+                                redeemedInsideCooldown =
+                                    _redeemInsideCooldown(r, plan, deficit, unclaimed);
+                            }
+                        }
                     }
                     hot = IERC20(assetAddr).balanceOf(address(this));
                 }
@@ -618,6 +623,7 @@ contract EpochedQueueModule {
         if (gapNeeded < unclaimed || hot < neededHot) {
             (bool valid, uint8 reason) = ICoreVault(address(this)).navStatus();
             if (!valid) {
+                if (redeemedInsideCooldown) revert ExitRedeemDidNotFund();
                 emit EpochFundingNavInvalid(epochId, reason);
                 _exitNonReentrant();
                 return;
@@ -673,6 +679,7 @@ contract EpochedQueueModule {
                 _syncOldestUnfunded(eq);
             }
         } else {
+            if (redeemedInsideCooldown) revert ExitRedeemDidNotFund();
             // Underfunded: stays CLOSED, retry as liquidity arrives. Nothing is
             // crystallized until this branch is NOT taken. Free liquidity is reported net
             // of other funded epochs' reservations (saturating), which is the number that
@@ -687,6 +694,37 @@ contract EpochedQueueModule {
         _syncInsolvencyLatch(eq, gross, owed, index);
 
         _exitNonReentrant();
+    }
+
+    /// @dev Redeems while the router's batch cooldown is open, only if that can fund the epoch: a redeem that does
+    ///      not would let anyone repeat it, at the cost of the withdrawal slippage, so it waits for the cooldown.
+    ///      In insolvency the epoch is owed a share of what the strategies really return, so the least the redeem
+    ///      must deliver allows for the part of the loss the epoch absorbs. What a strategy does not deliver may
+    ///      also still be in it, which leaves the epoch short: the caller undoes a redeem that did not fund it.
+    /// @return redeemed Whether the redeem ran
+    function _redeemInsideCooldown(
+        IStrategyRouter r,
+        IStrategyRouter.Pull[] memory plan,
+        uint256 deficit,
+        uint256 unclaimed
+    ) private returns (bool redeemed) {
+        uint256 asked;
+        for (uint256 i; i < plan.length; ++i) {
+            asked += plan[i].amount;
+        }
+        (uint256 gross, uint256 owed,) = _navState();
+        uint256 reserved = EpochQueueStorage.layout().reservedForClaims;
+        uint256 required = ExitRedeemLib.fundingFloor(
+            asked,
+            deficit,
+            gross > owed ? gross - owed : 0,
+            unclaimed,
+            owed > reserved ? owed - reserved : 0
+        );
+        try IRouterExitRedeem(address(r)).executeExitRedeem(plan, required) returns (uint256 got) {
+            redeemed = true;
+            emit Events.RealizedForQueue(deficit, got);
+        } catch {}
     }
 
     /// @notice Advance oldestUnfundedEpochId past any leading FUNDED epochs.

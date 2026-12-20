@@ -92,18 +92,19 @@ deposit(assets, receiver):
   2. _notPausedDeposits()            — FLAG_PAUSED / FLAG_PAUSED_DEPOSITS
   3. _enterNonReentrant()            — FLAG_REENTRANCY_LOCKED
   4. _ensureFreshWarmNav()           — auto-refresh, reverts if invalid/stale
-  5. _enforceDepositLimits()         — min/vault/user cap checks
-  6. feeA = mulBpsDown(assets, depBps)
-  7. net = assets - feeA
-  8. shares = convertToShares(net)
-  9. sharesFee = convertToShares(feeA)
-  10. safeTransferFrom(payer → vault, assets)
-  11. processorMint(receiver, shares + sharesFee)
-  12. processorTransfer(receiver → feeCollector, sharesFee)
-  13. emit Deposit, DepositFeeTaken
-  14. notifyIncentives (try/catch)
-  15. FM auto-close check (if FixedMaturity + Funding + autoClose)
-  16. _exitNonReentrant()
+  5. _requireValidNav()              — navStatus() must be valid, else NavInputInvalid(reason)
+  6. _enforceDepositLimits()         — min/vault/user cap checks
+  7. feeA = mulBpsDown(assets, depBps)
+  8. net = assets - feeA
+  9. shares = convertToShares(net)
+  10. sharesFee = convertToShares(feeA)
+  11. safeTransferFrom(payer → vault, assets)
+  12. processorMint(receiver, shares + sharesFee)
+  13. processorTransfer(receiver → feeCollector, sharesFee)
+  14. emit Deposit, DepositFeeTaken
+  15. notifyIncentives (try/catch)
+  16. FM auto-close check (if FixedMaturity + Funding + autoClose)
+  17. _exitNonReentrant()
 ```
 
 Source: `src/core/modules/ERC4626Module.sol:457-519`.
@@ -140,7 +141,7 @@ Source: `src/core/modules/ERC4626Module.sol:163-250`.
 | M2-I2 | `totalSupply` NEVER increases on any exit (no `_mint` in exit paths) |
 | M2-I3 | `forceWithdraw` does NOT consume epoch cap |
 | M2-I4 | Fee shares transferred via `processorTransfer` (not mint) — non-dilutive |
-| M2-I5 | Deposit rejected if warmNavValid=false or warmNav age > 15 min |
+| M2-I5 | Deposit and mint rejected whenever `navStatus()` is invalid: warm NAV invalid or older than 15 min, a strategy valuation failed, a strategy unhealthy, an oracle invalid |
 
 ### 2.6 Errors
 
@@ -150,6 +151,7 @@ Source: `src/core/modules/ERC4626Module.sol:163-250`.
 | `Paused`, `DepositsPaused`, `WithdrawalsPaused` | Flag checks |
 | `NavInvalid` | bufferManager=0 or warmNavValid=false after refresh attempt |
 | `NavStale` | warmNav timestamp > 15 min |
+| `NavInputInvalid(reason)` | deposit/mint while `navStatus()` reports 4 (strategy valuation failed), 5 (strategy unhealthy) or 6 (oracle invalid) |
 | `VaultDepositCapExceeded(after, cap)` | Total NAV + deposit > cap |
 | `UserDepositCapExceeded(after, cap)` | User assets + deposit > user cap |
 | `SlippageExceeded` | Slippage-protected overloads |
@@ -180,7 +182,7 @@ transfer fee shares and burn net shares. Epochs group liquidity funding and clai
 | `requestEpochWithdrawal(shares)` | PUBLIC | Fix a standard exit liability |
 | `requestInstantWithdrawal(shares)` | PUBLIC | Settle within the static cap or queue at the standard fee |
 | `closeCurrentEpoch()` | PUBLIC | Close the settlement bucket and open the next |
-| `fundEpoch(epochId)` | PUBLIC | Raise liquidity and crystallize the recovery index |
+| `fundEpoch(epochId)` | PUBLIC | Raise liquidity and crystallize the recovery index. During the router batch cooldown it redeems from the strategies only if that funds the epoch, and reverts with `ExitRedeemDidNotFund` when a redeem that ran left it unfunded |
 | `claimEpochAssets(epochId, claimId)` | PUBLIC | Pay the claimant using the funded cohort index |
 | `batchClaimEpochAssets(epochId, claimIds)` | PUBLIC | Settle a user's claims in one epoch |
 | `rollCapEpochIfNeeded()` | PUBLIC | Roll the cap period and snapshot shareholder NAV |
@@ -446,7 +448,7 @@ Handles all strategy capital flows: deploy surplus to strategies, realize assets
 | `realizeForQueue(uint256 amount)` | PUBLIC | Realize assets from strategies for queue settle |
 | `realizeForReserveAndOps(uint256 maxAmount)` | PUBLIC | Realize for hot buffer reserve maintenance |
 | `canRebalanceStrategies()` | PUBLIC view | Returns true if rebalance warranted |
-| `rebalanceStrategies(...)` | PUBLIC | Rebalance existing strategy allocations |
+| `rebalanceStrategies()` | PUBLIC | Move capital between strategies, within the router batch cooldown and the capacity of each destination |
 
 ### 7.3 Deploy Logic
 
@@ -469,6 +471,16 @@ If `rebalancePolicy`, `rebalanceGuard`, and `executionMemory` are set in `CoreSt
 3. `ExecutionMemory` records outcomes (gas cost, slippage).
 
 `strictExecutionMemory = true` makes execution conditional on ExecutionMemory recording succeeding.
+
+### 7.5 Strategy Rebalance
+
+`rebalanceStrategies()` runs in two phases:
+1. `StrategyRouter.executeRedeemBatch` withdraws from the strategies above their target, under the batch cooldown and every guardrail of section 14.4. What the destinations have no capacity for is not withdrawn, except by a safety plan, whose purpose is to leave the source.
+2. The withdrawn assets go straight to the strategies below their target, in order, each up to `StrategyRouter.depositCapacity`. They wait there as idle cash for `StrategyUpkeep.deployIdle()`, as after `deployToStrategies`.
+
+The second phase spends only what the first one withdrew. A destination that is paused, unhealthy, closed to deposits or at its cap receives nothing beyond its capacity; assets withdrawn without a destination stay in the vault. A rebalance that withdraws nothing uses no guard budget and leaves no record in `ExecutionMemory`. Every destination must also be registered in `StrategyUpkeep`.
+
+`VaultUpkeep` proposes `STRATEGY_REBALANCE` only once the batch cooldown is over.
 
 ---
 
@@ -697,38 +709,39 @@ Source: `src/core/modules/StrategyRouter.sol:38-76`.
 
 ### 14.4 Guardrail Modifiers
 
-All paths through `executeDepositBatch` and `executeRedeemBatch` pass through stacked modifiers evaluated before any state change:
+`executeRedeemBatch` passes through all of these checks, `executeExitRedeem` through all except `checkCooldown`, and `executeDepositBatch` through all except `checkBatchSize`:
 
 | Modifier | Purpose |
 |---|---|
-| `checkCooldown` | Minimum time between consecutive batches (`params.batchCooldownSeconds()`) |
-| `checkBatchSize(n)` | Rejects batches exceeding `MAX_DEPOSIT_LEGS` |
-| `checkAdapterAllowlist(addrs[])` | Rejects any strategy address not registered via `register()` |
-| `checkNavDelta` | Reverts post-execution if `|navAfter − navBefore| / navBefore > params.maxNavDeltaBps()` |
+| `checkCooldown` | Minimum time between consecutive batches (`params.minRebalanceCooldown()`) |
+| `checkBatchSize(n)` | Rejects redeem batches with more legs than `params.maxActionsPerBatch()`; a deposit batch is bounded by `MAX_DEPOSIT_LEGS` instead |
+| `checkAdapterAllowlist(addrs[])` | Rejects any strategy address for which `params.isAdapterAllowed()` is false |
+| `_checkNavDelta` | Reverts post-execution if `|navAfter − navBefore| / navBefore > params.maxNavDeltaBps()` |
 | `checkOracleFreshness` | Triple-check: (1) `isFresh` flag on params, (2) timestamp not in the future, (3) age ≤ `maxStaleSeconds` |
 
-Source: `src/core/modules/StrategyRouter.sol:235-380`.
+Source: `src/core/modules/StrategyRouter.sol`.
 
 ### 14.5 Public Functions
 
 | Function | Access | Description |
 |---|---|---|
-| `register(address)` | `onlyOwner` | Register strategy; validates `strategy.asset() == core.asset()` |
+| `register(address,uint16,uint16)` | `onlyOwner` | Register strategy; validates `strategy.asset() == core.asset()` |
 | `toggle(address,bool)` | `onlyOwner` | Enable / disable a registered strategy |
 | `setIntakeMode(IntakeMode)` | `onlyOwner` | Switch PRIORITY / WEIGHTED / SCORED |
-| `setLossCap(uint16)` | `onlyOwner` | Set aggregate loss cap in bps |
+| `setLossCapBps(uint16)` | `onlyOwner` | Set aggregate loss cap in bps |
 | `setLossCapPerStrategy(address,uint16)` | `onlyOwner` | Set per-strategy loss cap |
 | `setMaxStrategyBps(address,uint16)` | `onlyOwner` | Set per-strategy max allocation fraction |
 | `executeDepositBatch(Allocation[])` | `onlyCore` | Best-effort deposit batch with all guardrails |
 | `planRedeem(uint256)` | `view` | Compute optimal `Pull[]` plan for a target withdrawal amount |
 | `executeRedeemBatch(Pull[])` | `onlyCore` | Best-effort redeem batch with loss cap and NAV delta checks |
+| `executeExitRedeem(Pull[],uint256)` | `onlyCore` | Redeem for an exit: no cooldown, every other check of `executeRedeemBatch`, reverts with `ExitRedeemShort` unless it delivers the required amount. It restarts the cooldown of the other batches |
 | `harvest(uint256)` | `onlyCore` | Batch harvest with per-strategy try/catch; emits `HarvestBatchSummary` |
 | `emergencyRedeemBatch(Pull[])` | `onlyOwner` | Emergency exit: bypasses lossCap, navDelta, cooldown, oracle checks |
 | `forceRedeemForWithdraw(uint256)` | `onlyCore` | Greedy extraction sorted by available liquidity; no loss cap (W2 policy) |
 | `withdrawAllToCore(address)` | `onlyOwner` | Calls `IStrategy.withdrawAll(core)` on a single strategy |
 | `totalStrategyAssetsSafe()` | `view` | Gas-capped staticcall across all enabled strategies; never reverts |
 
-Source: `src/core/modules/StrategyRouter.sol:390-1164`.
+Source: `src/core/modules/StrategyRouter.sol`.
 
 ### 14.6 Incident-Response / Emergency Recovery (review Alternative 1, §27)
 
@@ -1040,7 +1053,9 @@ graph LR
     EM -->|safeTransfer| BM
     QM -->|refill| BM
 
-    LOM -->|executeDepositBatch| SR
+    LOM -->|executeRedeemBatch| SR
+    QM -->|executeRedeemBatch / executeExitRedeem| SR
+    EM -->|executeRedeemBatch / executeExitRedeem| SR
     LOM -->|query scorer| SR
     LOM -->|allocPlan| RAP
     LOM -->|validatePlan| RRG

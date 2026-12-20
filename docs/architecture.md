@@ -678,9 +678,12 @@ From the vault's perspective, the strategy boundary is:
 | `totalStrategyAssetsSafe()` | `CoreVault._totalAssetsBreakdown()` | NAV contribution from strategies |
 | `forceRedeemForWithdraw(amount)` | `ERC4626Module._forcePullAllLiquidity()` | Emergency redeem for forceWithdrawAll |
 | `isStrategyEnabled(strat)` | `ERC4626Module._validateAndExecutePlan()` | Validate plan in forceWithdraw |
-| `executeRedeemBatch(plan)` | `ERC4626Module._validateAndExecutePlan()` | Execute forceWithdraw plan |
+| `executeRedeemBatch(plan)` | `ERC4626Module._validateAndExecutePlan()`, `EpochedQueueModule.fundEpoch()`, `LiquidityOpsModule` | Execute a redeem plan, subject to the batch cooldown |
+| `executeExitRedeem(plan, required)` | `ERC4626Module`, `EpochedQueueModule` | Complete a forceWithdraw or an epoch funding during the batch cooldown |
 | `list()` | `LiquidityOpsModule.canDeploy()` | Check for enabled strategies |
-| `executeDepositBatch(plan)` | `LiquidityOpsModule.deployToStrategies()` | Deploy surplus to strategies |
+| `planDeposit(amount)` | `LiquidityOpsModule.deployToStrategies()` | Split a deploy between the strategies |
+| `depositCapacity(strat, nav)` | `LiquidityOpsModule.deployToStrategies()`, `rebalanceStrategies()` | Bound each transfer to a strategy |
+| `executeDepositBatch(plan)` | `FixedMaturityModule` | Deposit into the fixed-term strategy |
 
 The StrategyRouter enforces per-strategy allocation caps and health checks independently of the vault. For the full strategy system documentation see `multyr-strategies/docs/usdc-lending/overview.md`.
 
@@ -762,7 +765,7 @@ All external calls made by the vault system and their safety properties:
 | `totalStrategyAssetsSafe()` | `CoreVault._totalAssetsBreakdown()` | `StrategyRouter` | ~50K | Safe view; returns 0 on error |
 | `getDepositLimits()`, `getWithdrawalParams()` | `ERC4626Module`, `EpochedQueueModule` | `IParamsProvider` | ~5K | View; trust required (admin-set) |
 | `forceRedeemForWithdraw()` | `ERC4626Module._forcePullAllLiquidity()` | `StrategyRouter` | ~300K | Best-effort; called last |
-| `executeDepositBatch()` | `LiquidityOpsModule` | `StrategyRouter` | ~500K | Bounded by plan |
+| `executeDepositBatch()` | `FixedMaturityModule` | `StrategyRouter` | ~500K | Bounded by plan |
 | `bm.refill()` | `EpochedQueueModule.fundEpoch()` | `BufferManager` | ~200K best case; up to ~200K × 8 × adapter count worst case[^gas1] | try/catch; non-blocking |
 | `bm.forceRefill()` | `ERC4626Module._forcePullAllLiquidity()` | `BufferManager` | ~200K best case; up to ~200K × 8 × adapter count worst case[^gas1] | Best-effort |
 | `inc.onDeposit()` | `ERC4626Module._notifyIncentivesDeposit()` | `IIncentives` | ~50K | try/catch; non-blocking |

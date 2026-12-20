@@ -12,10 +12,12 @@ import {RevertClassifier} from "../libraries/RevertClassifier.sol";
 import {IParamsProvider} from "../../interfaces/IParamsProvider.sol";
 import {IBufferManager} from "../../interfaces/IBufferManager.sol";
 import {IStrategyRouter} from "../../interfaces/IStrategyRouter.sol";
+import {IRouterExitRedeem} from "../../interfaces/IRouterExitRedeem.sol";
 import {IIncentives} from "../../interfaces/IIncentives.sol";
 import {IIncentivesEngine} from "../../interfaces/IIncentivesEngine.sol";
 import {ICoreVault} from "../../interfaces/ICoreVault.sol";
 import {ExitEngineLib} from "../libraries/ExitEngineLib.sol";
+import {ExitRedeemLib} from "../libraries/ExitRedeemLib.sol";
 import {EpochQueueStorage} from "./EpochedQueueModule.sol";
 import {
     FixedMaturityStorage,
@@ -76,6 +78,9 @@ contract ERC4626Module {
     error ReentrancyGuardLocked();
     error NavStale();
     error NavInvalid();
+    /// @notice navStatus() reports an input of grossAssets() it cannot trust (4 strategy
+    ///         valuation failed, 5 strategy unhealthy, 6 oracle invalid): no price to mint at.
+    error NavInputInvalid(uint8 reason);
     /// @notice grossAssets < totalOwed: totalAssets() == 0, so share pricing is meaningless.
     error VaultInsolvent();
     /// @notice forceWithdraw() values at totalAssets() == 0 (insolvency mode, or no shareholder equity):
@@ -448,12 +453,14 @@ contract ERC4626Module {
         uint256 targetAssets
     );
 
-    /// @dev Deterministic liquidity pull: hot → warm → strategy
+    /// @dev Deterministic liquidity pull: hot → warm → strategy. Cash reserved for funded claims does not
+    ///      count as liquidity: the pull goes on until `assets` are covered on top of it.
     function _forcePullAllLiquidity(
         address assetAddr,
-        uint256 target,
+        uint256 assets,
         CoreStorage.Layout storage core
     ) internal {
+        uint256 target = assets + EpochQueueStorage.layout().reservedForClaims;
         uint256 hot = IERC20(assetAddr).balanceOf(address(this));
         if (hot >= target) return;
 
@@ -500,28 +507,33 @@ contract ERC4626Module {
         }
     }
 
-    /// @dev Source liquidity with user plan for force withdraw
+    /// @dev Source liquidity with user plan for force withdraw. Cash reserved for funded claims does not count
+    ///      as liquidity: the plan has to cover `assets` on top of it. Without a plan nothing is redeemed, and a
+    ///      shortfall of free cash alone is left to the caller's check.
     function _sourceLiquidityForForceWithdraw(
         address assetAddr,
         uint256 assets,
         IStrategyRouter.Pull[] calldata plan,
         CoreStorage.Layout storage core
     ) internal {
+        uint256 target =
+            assets + EpochQueueStorage.layout().reservedForClaims;
         uint256 hot = IERC20(assetAddr).balanceOf(address(this));
 
-        if (hot >= assets) return;
+        if (hot >= target) return;
 
-        uint256 needed = assets - hot;
+        uint256 needed = target - hot;
 
         IBufferManager bm = core.bufferManager;
         if (address(bm) != address(0)) {
             try bm.refill(needed) {
                 hot = IERC20(assetAddr).balanceOf(address(this));
-                if (hot >= assets) return;
-                needed = assets - hot;
+                if (hot >= target) return;
+                needed = target - hot;
             } catch {}
         }
 
+        if (plan.length == 0 && hot >= assets) return;
         _validateAndExecutePlan(plan, needed, core);
 
         hot = IERC20(assetAddr).balanceOf(address(this));
@@ -552,9 +564,42 @@ contract ERC4626Module {
 
         try r.executeRedeemBatch(plan) {}
         catch (bytes memory reason) {
-            if (RevertClassifier.isCritical(reason)) {
-                assembly { revert(add(reason, 32), mload(reason)) }
+            if (RevertClassifier.isBatchCooldown(reason)) {
+                _redeemInsideCooldown(r, plan, needed);
+            } else {
+                _bubbleCritical(reason);
             }
+        }
+    }
+
+    /// @dev Redeems `needed` while the router's batch cooldown is open. Only the part of the plan that covers it
+    ///      runs, leg by leg in the caller's order, and no leg is trimmed to less than the smallest ask.
+    function _redeemInsideCooldown(
+        IStrategyRouter r,
+        IStrategyRouter.Pull[] calldata plan,
+        uint256 needed
+    ) private {
+        uint256 remaining = ExitRedeemLib.askFor(needed, _asset());
+        uint256 minAsk = ExitRedeemLib.minAsk(_asset());
+        IStrategyRouter.Pull[] memory legs = new IStrategyRouter.Pull[](plan.length);
+        uint256 count;
+        for (; count < plan.length && remaining > 0; ++count) {
+            uint256 take = remaining > minAsk ? remaining : minAsk;
+            if (take > plan[count].amount) take = plan[count].amount;
+            legs[count] = IStrategyRouter.Pull({strat: plan[count].strat, amount: take});
+            remaining = remaining > take ? remaining - take : 0;
+        }
+        assembly { mstore(legs, count) }
+
+        try IRouterExitRedeem(address(r)).executeExitRedeem(legs, needed) {}
+        catch (bytes memory reason) {
+            _bubbleCritical(reason);
+        }
+    }
+
+    function _bubbleCritical(bytes memory reason) private pure {
+        if (RevertClassifier.isCritical(reason)) {
+            assembly { revert(add(reason, 32), mload(reason)) }
         }
     }
 
@@ -577,6 +622,7 @@ contract ERC4626Module {
         if (assets == 0) revert ZeroAmount();
         _requireSolvent();
         _ensureFreshWarmNav();
+        _requireValidNav();
 
         CoreStorage.Layout storage core = CoreStorage.layout();
         FeeStorage.Layout storage f = FeeStorage.layout();
@@ -650,6 +696,7 @@ contract ERC4626Module {
         if (shares == 0) revert ZeroAmount();
         _requireSolvent();
         _ensureFreshWarmNav();
+        _requireValidNav();
 
         CoreStorage.Layout storage core = CoreStorage.layout();
         FeeStorage.Layout storage f = FeeStorage.layout();
@@ -757,6 +804,12 @@ contract ERC4626Module {
 
         if (!valid) revert NavInvalid();
         if (block.timestamp > ts + MAX_WARM_NAV_AGE) revert NavStale();
+    }
+
+    /// @notice Refuses to price shares while navStatus() is invalid, the gate exit requests apply.
+    function _requireValidNav() internal view {
+        (bool valid, uint8 reason) = ICoreVault(address(this)).navStatus();
+        if (!valid) revert NavInputInvalid(reason);
     }
 
     /// @notice Best-effort soft refresh for exit paths (W2 = never block exits)

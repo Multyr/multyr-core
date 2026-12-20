@@ -15,6 +15,7 @@ import { IExecutionMemory } from "../../interfaces/IExecutionMemory.sol";
 import { AllocationTypes } from "../../interfaces/IAllocationTypes.sol";
 import { ICoreVault } from "../../interfaces/ICoreVault.sol";
 import { AllocationInvariantLib } from "../libraries/AllocationInvariantLib.sol";
+import { ExitRedeemLib } from "../libraries/ExitRedeemLib.sol";
 import { EpochQueueStorage } from "./EpochedQueueModule.sol";
 import {
     FixedMaturityStorage,
@@ -34,7 +35,7 @@ interface IRouterDepositCapacity {
 /// @notice Handles deploy-to-strategy operations via delegatecall from CoreVault
 /// @dev Called via delegatecall — uses EIP-7201 namespaced storage, no own storage.
 ///      address(this) in delegatecall context = CoreVault address.
-///      External calls from this module (e.g. r.executeDepositBatch) see msg.sender = CoreVault.
+///      External calls from this module (e.g. r.executeRedeemBatch) see msg.sender = CoreVault.
 contract LiquidityOpsModule {
     using SafeERC20 for IERC20;
 
@@ -320,12 +321,14 @@ contract LiquidityOpsModule {
         // Execute Phase A/B using scaled plan
         (uint256 totalWithdrawn, ) = _executeScaledPlan(r, scaled);
 
-        // Update Guard budget
-        uint16 actualMovedBps = tvl > 0 ? uint16((totalWithdrawn * 10_000) / tvl) : 0;
-        try IRouterRebalanceGuard(cs.rebalanceGuard).consumeBudget(actualMovedBps) {} catch {}
+        if (totalWithdrawn > 0) {
+            // Update Guard budget
+            uint16 actualMovedBps = tvl > 0 ? uint16((totalWithdrawn * 10_000) / tvl) : 0;
+            try IRouterRebalanceGuard(cs.rebalanceGuard).consumeBudget(actualMovedBps) {} catch {}
 
-        // Record execution in ExecutionMemory (strict vs best-effort — Correction #11)
-        _recordExecution(cs, scaled, totalWithdrawn);
+            // Record execution in ExecutionMemory (strict vs best-effort — Correction #11)
+            _recordExecution(cs, scaled, totalWithdrawn);
+        }
 
         emit Events.StrategiesRebalanced(totalWithdrawn, scaled.strategies.length);
     }
@@ -343,65 +346,17 @@ contract LiquidityOpsModule {
         uint256[] memory targets = IStrategyScorer(scorerAddr).computeAllocations(eligible, tvl);
         uint256 ek = eligible.length;
 
-        // Phase A
-        uint256 totalWithdrawn = 0;
-        {
-            uint256 pullCount = 0;
-            for (uint256 i = 0; i < ek;) {
-                if (currentAllocs[i] > targets[i]) pullCount++;
-                unchecked { ++i; }
-            }
-
-            if (pullCount > 0) {
-                IStrategyRouter.Pull[] memory pulls = new IStrategyRouter.Pull[](pullCount);
-                uint256 pk = 0;
-                for (uint256 i = 0; i < ek;) {
-                    if (currentAllocs[i] > targets[i]) {
-                        pulls[pk++] = IStrategyRouter.Pull(eligible[i], currentAllocs[i] - targets[i]);
-                    }
-                    unchecked { ++i; }
-                }
-                (uint256 got,) = r.executeRedeemBatch(pulls);
-                totalWithdrawn = got;
-            }
+        uint256[] memory withdraws = new uint256[](ek);
+        uint256[] memory deposits = new uint256[](ek);
+        for (uint256 i = 0; i < ek;) {
+            if (currentAllocs[i] > targets[i]) withdraws[i] = currentAllocs[i] - targets[i];
+            else deposits[i] = targets[i] - currentAllocs[i];
+            unchecked { ++i; }
         }
+        _fitToCapacity(r, eligible, withdraws, deposits);
 
-        // Phase B
-        if (totalWithdrawn > 0) {
-            uint256 depositCount = 0;
-            for (uint256 i = 0; i < ek;) {
-                if (targets[i] > currentAllocs[i]) depositCount++;
-                unchecked { ++i; }
-            }
-
-            if (depositCount > 0) {
-                IStrategyRouter.Allocation[] memory deposits = new IStrategyRouter.Allocation[](depositCount);
-                uint256 dk = 0;
-                uint256 remaining = totalWithdrawn;
-                // Resolve the invariant asset address once. If the query fails,
-                // skip transfers that require the address.
-                (bool assetOk, bytes memory assetData) =
-                    address(this).staticcall(abi.encodeWithSignature("asset()"));
-                address assetAddr =
-                    (assetOk && assetData.length == 32) ? abi.decode(assetData, (address)) : address(0);
-                if (assetAddr != address(0)) {
-                    for (uint256 i = 0; i < ek && remaining > 0;) {
-                        if (targets[i] > currentAllocs[i]) {
-                            uint256 need = targets[i] - currentAllocs[i];
-                            uint256 give = need > remaining ? remaining : need;
-                            IERC20(assetAddr).safeTransfer(eligible[i], give);
-                            deposits[dk++] = IStrategyRouter.Allocation(eligible[i], give, true);
-                            remaining -= give;
-                        }
-                        unchecked { ++i; }
-                    }
-                }
-                assembly { mstore(deposits, dk) }
-                if (dk > 0) {
-                    r.executeDepositBatch(deposits);
-                }
-            }
-        }
+        uint256 totalWithdrawn = _withdrawFromStrategies(r, eligible, withdraws);
+        _routeWithdrawn(r, eligible, deposits, totalWithdrawn);
 
         emit Events.StrategiesRebalanced(totalWithdrawn, ek);
     }
@@ -492,58 +447,104 @@ contract LiquidityOpsModule {
         return AllocationInvariantLib.scalePlan(plan, scaleBps, idleUsd);
     }
 
-    /// @dev Execute the scaled plan via router.executeRedeemBatch + executeDepositBatch.
+    /// @dev Execute the scaled plan: router.executeRedeemBatch, then _routeWithdrawn. A safety plan withdraws in
+    ///      full even when no destination can take the assets: leaving the source is its purpose.
     function _executeScaledPlan(IStrategyRouter r, AllocationTypes.RebalancePlan memory scaled)
         internal returns (uint256 totalWithdrawn, uint256 totalDeposited)
     {
-        uint256 n = scaled.strategies.length;
-
-        // Phase A: withdraws
-        {
-            uint256 pullCount = 0;
-            for (uint256 i = 0; i < n; i++) {
-                if (scaled.withdrawAmounts[i] > 0) pullCount++;
-            }
-            if (pullCount > 0) {
-                IStrategyRouter.Pull[] memory pulls = new IStrategyRouter.Pull[](pullCount);
-                uint256 pk = 0;
-                for (uint256 i = 0; i < n; i++) {
-                    if (scaled.withdrawAmounts[i] > 0) {
-                        pulls[pk++] = IStrategyRouter.Pull(scaled.strategies[i], scaled.withdrawAmounts[i]);
-                    }
-                }
-                (uint256 got,) = r.executeRedeemBatch(pulls);
-                totalWithdrawn = got;
-            }
+        if (!scaled.isSafetyPlan) {
+            uint256 cut = _fitToCapacity(
+                r, scaled.strategies, scaled.withdrawAmounts, scaled.depositAmounts
+            );
+            scaled.totalMoveUsd = scaled.totalMoveUsd > cut ? scaled.totalMoveUsd - cut : 0;
         }
+        totalWithdrawn = _withdrawFromStrategies(r, scaled.strategies, scaled.withdrawAmounts);
+        totalDeposited =
+            _routeWithdrawn(r, scaled.strategies, scaled.depositAmounts, totalWithdrawn);
+    }
 
-        // Phase B: deposits
-        if (totalWithdrawn > 0) {
-            uint256 depCount = 0;
-            for (uint256 i = 0; i < n; i++) {
-                if (scaled.depositAmounts[i] > 0) depCount++;
-            }
-            if (depCount > 0) {
-                IStrategyRouter.Allocation[] memory deposits = new IStrategyRouter.Allocation[](depCount);
-                uint256 dk = 0;
-                uint256 remaining = totalWithdrawn;
-                (bool ok, bytes memory assetData) = address(this).staticcall(abi.encodeWithSignature("asset()"));
-                if (!ok || assetData.length != 32) return (totalWithdrawn, 0);
-                address assetAddr = abi.decode(assetData, (address));
-                for (uint256 i = 0; i < n && remaining > 0; i++) {
-                    uint256 want = scaled.depositAmounts[i];
-                    if (want == 0) continue;
-                    uint256 give = want > remaining ? remaining : want;
-                    IERC20(assetAddr).safeTransfer(scaled.strategies[i], give);
-                    deposits[dk++] = IStrategyRouter.Allocation(scaled.strategies[i], give, true);
-                    remaining -= give;
-                }
-                assembly { mstore(deposits, dk) }
-                if (dk > 0) {
-                    r.executeDepositBatch(deposits);
-                    totalDeposited = totalWithdrawn - remaining;
-                }
-            }
+    /// @dev Lowers `withdraws`, in place, by what the destinations have no capacity for. Cash that no strategy
+    ///      can take would go back to its source with the next deploy, having paid the withdrawal slippage for
+    ///      nothing. A withdrawal left with less than the smallest ask is dropped.
+    /// @param deposits Assets wanted by each strategy, aligned to `strategies`; lowered to its capacity
+    /// @return cut Assets no longer withdrawn
+    function _fitToCapacity(
+        IStrategyRouter r,
+        address[] memory strategies,
+        uint256[] memory withdraws,
+        uint256[] memory deposits
+    ) private view returns (uint256 cut) {
+        uint256 nav = ICoreVault(address(this)).grossAssets();
+        uint256 wanted;
+        uint256 deliverable;
+        uint256 withdrawn;
+        for (uint256 i = 0; i < strategies.length; ++i) {
+            withdrawn += withdraws[i];
+            if (deposits[i] == 0) continue;
+            wanted += deposits[i];
+            uint256 capacity =
+                IRouterDepositCapacity(address(r)).depositCapacity(strategies[i], nav);
+            if (deposits[i] > capacity) deposits[i] = capacity;
+            deliverable += deposits[i];
+        }
+        if (wanted > withdrawn) wanted = withdrawn;
+        if (deliverable >= wanted) return 0;
+
+        uint256 excess = wanted - deliverable;
+        uint256 minAsk = ExitRedeemLib.minAsk(ICoreVault(address(this)).asset());
+        for (uint256 i = strategies.length; i > 0 && excess > 0; --i) {
+            uint256 amount = withdraws[i - 1];
+            uint256 less = amount < excess ? amount : excess;
+            excess -= less;
+            if (amount - less < minAsk) less = amount;
+            withdraws[i - 1] = amount - less;
+            cut += less;
+        }
+    }
+
+    /// @dev Withdraws `amounts` from the strategies in one router batch.
+    /// @return got Assets the vault received
+    function _withdrawFromStrategies(
+        IStrategyRouter r,
+        address[] memory strategies,
+        uint256[] memory amounts
+    ) private returns (uint256 got) {
+        IStrategyRouter.Pull[] memory pulls = new IStrategyRouter.Pull[](strategies.length);
+        uint256 count;
+        for (uint256 i = 0; i < strategies.length; ++i) {
+            if (amounts[i] > 0) pulls[count++] = IStrategyRouter.Pull(strategies[i], amounts[i]);
+        }
+        if (count == 0) return 0;
+        assembly { mstore(pulls, count) }
+        (got,) = r.executeRedeemBatch(pulls);
+    }
+
+    /// @dev Sends what a rebalance withdrew to the strategies it is meant for, in order and within the capacity
+    ///      the router reports for each. The funds wait there as idle cash for StrategyUpkeep.deployIdle(), as
+    ///      after a deploy. What no strategy can take stays in the vault; the vault's own cash is never used.
+    /// @param amounts Assets wanted by each strategy, aligned to `strategies`
+    /// @param withdrawn Assets the rebalance brought into the vault
+    /// @return routed Assets sent
+    function _routeWithdrawn(
+        IStrategyRouter r,
+        address[] memory strategies,
+        uint256[] memory amounts,
+        uint256 withdrawn
+    ) private returns (uint256 routed) {
+        if (withdrawn == 0) return 0;
+        IERC20 asset_ = IERC20(ICoreVault(address(this)).asset());
+        uint256 nav = ICoreVault(address(this)).grossAssets();
+        for (uint256 i = 0; i < strategies.length && routed < withdrawn; ++i) {
+            uint256 amount = amounts[i];
+            if (amount == 0) continue;
+            uint256 capacity =
+                IRouterDepositCapacity(address(r)).depositCapacity(strategies[i], nav);
+            if (amount > capacity) amount = capacity;
+            if (amount > withdrawn - routed) amount = withdrawn - routed;
+            if (amount == 0) continue;
+            routed += amount;
+            asset_.safeTransfer(strategies[i], amount);
+            emit Events.RoutedToStrategy(strategies[i], amount, asset_.balanceOf(address(this)));
         }
     }
 

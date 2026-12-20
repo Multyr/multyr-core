@@ -2,6 +2,7 @@
 pragma solidity ^0.8.28;
 
 import { IStrategyRouter, IStrategy } from "../../interfaces/IStrategyRouter.sol";
+import { IRouterExitRedeem } from "../../interfaces/IRouterExitRedeem.sol";
 import { IParamsProvider } from "../../interfaces/IParamsProvider.sol";
 import { IPriceOracleMiddleware } from "../../interfaces/IPriceOracleMiddleware.sol";
 import { IStrategyHealthRegistry } from "../../interfaces/IStrategyHealthRegistry.sol";
@@ -17,17 +18,25 @@ interface ICoreVault {
     function bufferManager() external view returns (IBufferManager);
 }
 
-contract StrategyRouter is IStrategyRouter, ReentrancyGuard {
+contract StrategyRouter is IStrategyRouter, IRouterExitRedeem, ReentrancyGuard {
     // ---------------- access ----------------
     address public override core; // unico chiamante autorizzato alle funzioni mutative operative
     address public owner; // admin/guardian
     modifier onlyOwner() {
-        require(msg.sender == owner, "not-owner");
+        _checkOwner();
         _;
     }
     modifier onlyCore() {
-        require(msg.sender == core, "not-core");
+        _checkCore();
         _;
+    }
+
+    function _checkOwner() private view {
+        require(msg.sender == owner, "not-owner");
+    }
+
+    function _checkCore() private view {
+        require(msg.sender == core, "not-core");
     }
 
     // ---------------- state ----------------
@@ -577,10 +586,9 @@ contract StrategyRouter is IStrategyRouter, ReentrancyGuard {
         _;
     }
 
-    /// @notice Check NAV delta is within acceptable range
-    modifier checkNavDelta(uint256 navBefore, uint256 navAfter) {
-        _;
-        uint256 deltaBps = _calculateNavDeltaBps(navBefore, navAfter);
+    /// @dev Reverts if the core NAV moved from `navBefore` by more than the configured maximum.
+    function _checkNavDelta(uint256 navBefore) private view {
+        uint256 deltaBps = _calculateNavDeltaBps(navBefore, _getCoreNav());
         uint256 maxDelta = params.maxNavDeltaBps();
         if (deltaBps > maxDelta) {
             revert NavDeltaExceeded(deltaBps, maxDelta);
@@ -865,13 +873,7 @@ contract StrategyRouter is IStrategyRouter, ReentrancyGuard {
                 totalDeposited += received; // CTO: sum actual received, not planned amount
 
                 // A1: Update cached NAV after successful operation (non-critical)
-                if (address(healthRegistry) != address(0)) {
-                    try IStrategy(plan[i].strat).totalAssets() returns (uint256 nav) {
-                        healthRegistry.updateLastKnownNAV(plan[i].strat, nav);
-                    } catch (bytes memory reason) {
-                        emit ExternalCallFailed(plan[i].strat, IStrategy.totalAssets.selector, block.timestamp, reason);
-                    }
-                }
+                _refreshLastKnownNav(plan[i].strat);
             } else {
                 emit StrategyDepositSkipped(plan[i].strat, plan[i].amount, depositReason);
                 // Continue - don't revert batch for non-critical failure
@@ -881,12 +883,7 @@ contract StrategyRouter is IStrategyRouter, ReentrancyGuard {
         emit DepositBatchSummary(attempted, succeeded, totalDeposited);
 
         // CRITICAL CHECK: NAV delta (still revert if violated)
-        uint256 navAfter = _getCoreNav();
-        uint256 deltaBps = _calculateNavDeltaBps(navBefore, navAfter);
-        uint256 maxDelta = params.maxNavDeltaBps();
-        if (deltaBps > maxDelta) {
-            revert NavDeltaExceeded(deltaBps, maxDelta);
-        }
+        _checkNavDelta(navBefore);
     }
 
     function planRedeem(uint256 required) external view override returns (Pull[] memory plan) {
@@ -972,6 +969,26 @@ contract StrategyRouter is IStrategyRouter, ReentrancyGuard {
         nonReentrant
         onlyCore
         checkCooldown
+        returns (uint256 got, uint256 loss)
+    {
+        return _redeemBatch(plan);
+    }
+
+    /// @inheritdoc IRouterExitRedeem
+    function executeExitRedeem(Pull[] calldata plan, uint256 required)
+        external
+        override
+        nonReentrant
+        onlyCore
+        returns (uint256 got)
+    {
+        (got,) = _redeemBatch(plan);
+        if (got < required) revert ExitRedeemShort(required, got);
+        lastBatchTimestamp = uint64(block.timestamp);
+    }
+
+    function _redeemBatch(Pull[] calldata plan)
+        private
         checkBatchSize(plan.length)
         checkAdapterAllowlist(_extractAdaptersFromPulls(plan))
         checkOracleFreshness
@@ -1028,13 +1045,7 @@ contract StrategyRouter is IStrategyRouter, ReentrancyGuard {
                 succeeded++;
 
                 // A1: Update cached NAV after withdrawal (non-critical)
-                if (address(healthRegistry) != address(0)) {
-                    try IStrategy(plan[i].strat).totalAssets() returns (uint256 nav) {
-                        healthRegistry.updateLastKnownNAV(plan[i].strat, nav);
-                    } catch (bytes memory reason) {
-                        emit ExternalCallFailed(plan[i].strat, IStrategy.totalAssets.selector, block.timestamp, reason);
-                    }
-                }
+                _refreshLastKnownNav(plan[i].strat);
             } catch (bytes memory reason) {
                 emit StrategyRedeemSkipped(plan[i].strat, plan[i].amount, reason);
                 // Continue for non-critical failures
@@ -1053,12 +1064,7 @@ contract StrategyRouter is IStrategyRouter, ReentrancyGuard {
         }
 
         // CRITICAL CHECK: NAV delta (revert if violated)
-        uint256 navAfter = _getCoreNav();
-        uint256 deltaBps = _calculateNavDeltaBps(navBefore, navAfter);
-        uint256 maxDelta = params.maxNavDeltaBps();
-        if (deltaBps > maxDelta) {
-            revert NavDeltaExceeded(deltaBps, maxDelta);
-        }
+        _checkNavDelta(navBefore);
     }
 
     function harvest(uint256 maxStrategies)
@@ -1121,6 +1127,18 @@ contract StrategyRouter is IStrategyRouter, ReentrancyGuard {
     ///      same revert-on-failure semantics, cheaper (no runtime selector hashing).
     function _balance(address a) internal view returns (uint256) {
         return IERC20(ICoreVault(core).asset()).balanceOf(a);
+    }
+
+    /// @dev Stores the strategy's valuation in the health registry, when one is set and it can be read.
+    function _refreshLastKnownNav(address strat) private {
+        if (address(healthRegistry) == address(0)) return;
+        try IStrategy(strat).totalAssets() returns (uint256 nav) {
+            healthRegistry.updateLastKnownNAV(strat, nav);
+        } catch (bytes memory reason) {
+            emit ExternalCallFailed(
+                strat, IStrategy.totalAssets.selector, block.timestamp, reason
+            );
+        }
     }
 
     /// @dev Check if strategy is healthy for deposits (FAIL-CLOSED)

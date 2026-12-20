@@ -21,6 +21,11 @@ library RevertClassifier {
     bytes4 internal constant AGGREGATED_LOSS_CAP_EXCEEDED =
         bytes4(keccak256("AggregatedLossCapExceeded(uint256,uint256,uint256)"));
 
+    /// @dev CooldownNotMet(uint256,uint256) selector
+    /// @dev This error indicates another router batch ran too recently
+    bytes4 internal constant COOLDOWN_NOT_MET =
+        bytes4(keccak256("CooldownNotMet(uint256,uint256)"));
+
     // ═══════════════════════════════════════════════════════════════════════════════
     // CLASSIFICATION FUNCTION
     // ═══════════════════════════════════════════════════════════════════════════════
@@ -40,5 +45,10 @@ library RevertClassifier {
         }
 
         return selector == LOSS_CAP_EXCEEDED || selector == AGGREGATED_LOSS_CAP_EXCEEDED;
+    }
+
+    /// @notice Check if the router refused a batch only because the previous one is too recent
+    function isBatchCooldown(bytes memory reason) internal pure returns (bool) {
+        return bytes4(reason) == COOLDOWN_NOT_MET;
     }
 }

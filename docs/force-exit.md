@@ -124,7 +124,7 @@ struct Pull {
  6. sharesSpent = baseShares + feeShares
  7. if sharesSpent > maxShares: revert SlippageExceeded()
  8. if caller != owner_: check ERC20 allowance caller → owner_; deduct allowance
- 9. _checkWithdrawalLimitsForForce(assets)  — min asset check
+ 9. _checkWithdrawalLimitsForForce(owner_, gross)  — per-transaction and per-block limits
 10. _sourceLiquidityForForceWithdraw(assets, plan)
     → router.executeRedeemBatch(plan)       — router pulls from strategies
 11. _transferShares(owner_, feeCollector, feeShares)
@@ -138,36 +138,46 @@ struct Pull {
 
 ### 3.3 Liquidity sourcing
 
-`_sourceLiquidityForForceWithdraw(assets, plan)` validates the plan and calls the strategy router:
+`_sourceLiquidityForForceWithdraw(assets, plan)` validates the plan and calls the strategy router. Cash reserved for the claims of funded epochs does not count as liquidity: the exit has to be covered on top of it.
 
 ```
-MAX_FORCE_LEGS = 10 (src/core/modules/ERC4626Module.sol:74)
+hot    = vault balance
+target = assets + reservedForClaims
+if hot >= target: return                        -- no redeem
+
+needed = target - hot, less what BufferManager.refill(needed) brings in
 
 Validation:
-  if plan.length > MAX_FORCE_LEGS: revert TooManyLegs()
   if plan.length == 0: revert EmptyPlan()
+  if plan.length > MAX_FORCE_LEGS (10): revert PlanTooLong()
+  for each leg: amount > 0 (InvalidPlanAmount), strategy enabled (StrategyDisabled)
+  if sum(plan[i].amount) < needed: revert PlanSumInsufficient()
 
 Execution:
-  got = router.executeRedeemBatch(plan)
-  if got < assets: revert InsufficientAssets(got, assets)
+  router.executeRedeemBatch(plan)               -- loss-cap reverts are passed on to the caller
+  if vault balance < assets: revert InsufficientLiquidity()
+
+Back in forceWithdraw:
+  if vault balance - reservedForClaims < assets: revert InsufficientFreeLiquidity()
 ```
 
 `router.executeRedeemBatch(Pull[])` (`IStrategyRouter.sol:L78`) is a privileged call — the vault (via router's CORE_ROLE) executes partial redeems from each named strategy. Each `Pull.amount` specifies how many underlying units to pull from `Pull.strat`. The router transfers assets directly to the vault.
 
-The user is responsible for sizing the plan correctly. If the plan underestimates available liquidity per strategy, `executeRedeemBatch` may return `got < assets` and the call reverts. The user must re-simulate and re-submit.
+When another router batch ran within `minRebalanceCooldown`, the module calls `router.executeExitRedeem(legs, needed)` instead. `legs` is the part of the plan, in the caller's order, that covers `needed` plus a 0.5% slippage margin. The other router checks apply, and the call fails unless `needed` is delivered in full.
+
+The user is responsible for sizing the plan correctly: `assets` plus `reservedForClaims()`, less the cash in the vault and in the warm adapters. If a strategy delivers less than its leg asks for, the vault can end up short and the call reverts. The user must re-simulate and re-submit.
 
 ### 3.3.1 _checkWithdrawalLimitsForForce
 
-Before calling the router, `_checkWithdrawalLimitsForForce(assets)` validates the requested amount:
+Before any liquidity is sourced, `_checkWithdrawalLimitsForForce(owner_, gross)` checks the exit, fees included, against the limits in `WithdrawalParams`:
 
 ```
-if assets == 0: revert ZeroAmount()
-if assets < minForceWithdrawAssets: revert BelowMinimum()
+if maxWithdrawalPerTx > 0 and gross > maxWithdrawalPerTx: revert WithdrawalLimitExceeded()
+if maxWithdrawalPerBlock > 0 and (withdrawn in this block + gross) > maxWithdrawalPerBlock:
+    revert WithdrawalLimitExceeded()
 ```
 
-`minForceWithdrawAssets` is a governance-configurable parameter (in `WithdrawalParams`). Setting it to 0 disables the minimum check.
-
-The minimum serves as a griefing defense: without it, a user could submit 1 wei force withdrawals, triggering router calls at near-zero cost to the protocol.
+A limit set to 0 is disabled. The lock period does not apply to force exits.
 
 ### 3.4 Slippage protection
 
@@ -213,9 +223,10 @@ No plan — `forceWithdrawAll` pulls all caller shares and sources liquidity aut
  8. targetAssets = convertToAssets(netShares)
  9. _checkWithdrawalLimitsForForce(targetAssets)   — checked against the FULL ask
 10. _forcePullAllLiquidity(targetAssets)
-    → router.forceRedeemForWithdraw(targetAssets)  — greedy, no LossCap
+    → router.forceRedeemForWithdraw(missing)  — greedy, no LossCap; `missing` is what hot and warm
+      cash do not cover of targetAssets + reservedForClaims
     (pulled BEFORE sizing the burn/fee — best-effort, no plan)
-11. assetsReceived = min(IERC20(_asset()).balanceOf(vault), targetAssets)   // best-effort
+11. assetsReceived = min(vault balance - reservedForClaims, targetAssets)   // best-effort
 11a. if assetsReceived < minAssetsOut: revert SlippageExceeded()   // F-03 — reverts BEFORE any burn/transfer below
 12. fillRatio = targetAssets == 0 ? 1 : assetsReceived / targetAssets
     netSharesToBurn      = netShares      × fillRatio
@@ -276,7 +287,7 @@ Example: witBps=50, forceExitPenaltyBps=200, preMaturityBps=500
 | **FX1** | FORCE exits do not consume the epoch cap | `consumeEpochCap` is absent from both force functions |
 | **FX2** | FORCE exits bypass the lock period | No `lastDepositTs` check in `forceWithdraw` or `forceWithdrawAll` |
 | **FX3** | Fee shares transferred, not minted | `_transferShares(owner_, feeCollector, feeShares)` |
-| **FX4** | `forceWithdraw` delivers exact `assets` or reverts | `if got < assets: revert InsufficientAssets(got, assets)` |
+| **FX4** | `forceWithdraw` delivers exact `assets` or reverts | `InsufficientLiquidity` / `InsufficientFreeLiquidity` after sourcing |
 | **FX5** | `forceWithdrawAll` cannot over-pay (never sends > `targetAssets`) | `min(hot, targetAssets)` ensures no overshoot |
 | **FX8** | `forceWithdrawAll` burns shares/transfers fees proportional to the fill ratio (`assetsReceived / targetAssets`); never destroys unfilled share value | `netSharesToBurn = netShares × fillRatio`, `feeSharesToTransfer = totalFeeShares × fillRatio` |
 | **FX9** | `forceWithdrawAll` cannot silently under-fill below the caller's stated floor (F-03) | `if assetsReceived < minAssetsOut: revert SlippageExceeded()`, checked before any burn/transfer |
@@ -289,9 +300,9 @@ Example: witBps=50, forceExitPenaltyBps=200, preMaturityBps=500
 
 | Threat | Mitigation |
 |--------|-----------|
-| **Force exit griefing** (repeatedly forcing small exits to drain router) | `_checkWithdrawalLimitsForForce` minimum assets check; fee cost makes griefing economically unattractive |
+| **Force exit griefing** (repeatedly forcing small exits to drain router) | Every exit burns the caller's shares and pays the force-exit fee; per-transaction and per-block limits bound its size |
 | **Pre-maturity insider exit** | `preMaturityForceExitPenaltyBps` surcharge; governance-set value discourages routine pre-maturity force exits |
-| **Plan manipulation** (user provides plan that extracts > assets) | `executeRedeemBatch` transfers exact amounts per leg; the router enforces that `got == plan total` |
+| **Plan manipulation** (user provides plan that extracts > assets) | Legs only move assets from strategies to the vault; the caller is always paid exactly `assets`, against shares burned at the current price |
 | **PPS manipulation between simulate and tx** | `maxShares` slippage cap; `_ensureFreshWarmNav()` mandatory NAV refresh before computation |
 | **Reentrancy during USDC transfer** | `nonReentrant` modifier (`_enterNonReentrant` / `_exitNonReentrant`) on both force functions |
 
@@ -491,6 +502,6 @@ Step 8: caller(bob) != owner_(alice)
 
 **Discrepancies** (ADR-015 §5):
 
-1. `forceWithdrawAll` step 11 uses `min(IERC20(_asset()).balanceOf(vault), targetAssets)` as `assetsReceived`. This means the user may receive less than `targetAssets` if the router cannot fully source the required liquidity. This behavior remains intentional ("best-effort") — `forceWithdrawAll` still does not guarantee full liquidity — but it is no longer *silent*: `assetsReceived < targetAssets` no longer burns 100% of the caller's shares (burn/fee scale with `assetsReceived / targetAssets`, proportional burn, §4.2), and as of F-03 the caller can also require `assetsReceived >= minAssetsOut` or have the entire call revert with no state change (§4.1, §4.2 step 11a). Callers who pass `minAssetsOut = 0` are still opting into the old unbounded-partial-fill behavior and should verify `assetsReceived` in the emitted `ForceWithdrawAllExecuted` event.
+1. `forceWithdrawAll` step 11 uses `min(vault balance - reservedForClaims, targetAssets)` as `assetsReceived`. This means the user may receive less than `targetAssets` if the router cannot fully source the required liquidity. This behavior remains intentional ("best-effort") — `forceWithdrawAll` still does not guarantee full liquidity — but it is no longer *silent*: `assetsReceived < targetAssets` no longer burns 100% of the caller's shares (burn/fee scale with `assetsReceived / targetAssets`, proportional burn, §4.2), and as of F-03 the caller can also require `assetsReceived >= minAssetsOut` or have the entire call revert with no state change (§4.1, §4.2 step 11a). Callers who pass `minAssetsOut = 0` are still opting into the old unbounded-partial-fill behavior and should verify `assetsReceived` in the emitted `ForceWithdrawAllExecuted` event.
 
-2. The `_sourceLiquidityForForceWithdraw` function validates `plan.length > 0` and `plan.length <= MAX_FORCE_LEGS`. However, it does not validate that `sum(plan[i].amount) >= assets`. A plan that provides insufficient liquidity will cause `executeRedeemBatch` to return `got < assets`, triggering `InsufficientAssets`. Users must pre-simulate to size plans correctly.
+2. The `_sourceLiquidityForForceWithdraw` function validates `plan.length > 0` and `plan.length <= MAX_FORCE_LEGS`. It also requires the legs to add up to what hot and warm cash do not cover (`PlanSumInsufficient`). A strategy can still deliver less than its leg asks for, which reverts with `InsufficientLiquidity`. Users must pre-simulate to size plans correctly.

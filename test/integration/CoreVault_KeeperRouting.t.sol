@@ -486,6 +486,14 @@ contract MockStrategy is IStrategy {
         return (0, 0);
     }
 
+    function paused() external pure returns (bool) {
+        return false;
+    }
+
+    function depositsDisabled() external pure returns (bool) {
+        return false;
+    }
+
     function setActive(bool a) external override {
         _isActive = a;
     }
