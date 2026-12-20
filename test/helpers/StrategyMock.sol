@@ -33,6 +33,14 @@ contract StrategyMock is IStrategyVaultLike {
         return IERC20(token).balanceOf(address(this));
     }
 
+    function paused() external pure returns (bool) {
+        return false;
+    }
+
+    function depositsDisabled() external pure returns (bool) {
+        return false;
+    }
+
     function deposit(uint256 assets) external pure returns (uint256 received) {
         // Assets are already transferred by Core directly to this contract
         // Just acknowledge the deposit (no transfer needed)
