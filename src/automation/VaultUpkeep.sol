@@ -273,14 +273,15 @@ contract VaultUpkeep is AutomationCompatibleInterface, Ownable {
 
         // Priority 4/5: DEPLOY vs REALIZE with fairness
         // Each has its own cooldown tracking (separate from StrategyRouter batch cooldown).
-        // Starvation guard: if REALIZE hasn't run for 2x cooldown, it gets priority.
+        // Starvation guard: if REALIZE hasn't run for 2x cooldown, it gets priority over
+        // DEPLOY. Both wait for the router batch cooldown.
         // Alternation: if both ready, last-action loser goes first.
         {
             bool batchOk = _isBatchCooldownElapsed();
 
             bool deployReady = batchOk && block.timestamp >= uint256(lastDeployTs) + uint256(deployRealizeCooldown);
             bool realizeReady = batchOk && block.timestamp >= uint256(lastRealizeTs) + uint256(deployRealizeCooldown);
-            bool realizeStarved = block.timestamp >= uint256(lastRealizeTs) + uint256(deployRealizeCooldown) * 2;
+            bool realizeStarved = batchOk && block.timestamp >= uint256(lastRealizeTs) + uint256(deployRealizeCooldown) * 2;
             bool lastWasDeploy = lastAction == 1;
 
             // Probe readiness
