@@ -8,7 +8,7 @@ import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
 import { IFixedMaturityModule } from "../interfaces/IFixedMaturityModule.sol";
 import { VaultMode, VaultState } from "../core/storage/FixedMaturityStorage.sol";
 import { FixedMaturityAutomationDisabledForMode } from "../core/libraries/Errors.sol";
-import { StrategyRouter } from "../core/modules/StrategyRouter.sol";
+import { RevertClassifier } from "../core/libraries/RevertClassifier.sol";
 
 /// @notice Minimal interface for CoreVault + EpochedQueueModule (epoch-model queue)
 interface ICoreVault {
@@ -268,8 +268,12 @@ contract VaultUpkeep is AutomationCompatibleInterface, Ownable {
         // Priority 3.5: STRATEGY_REBALANCE (inter-strategy allocation, regime-aware cooldown)
         // Distinct from REBALANCE (buffer hot/warm). Only if 2+ eligible strategies.
         // V10: effective cooldown depends on regime (STABLE=24h, VOLATILE=12h, STRESS=4h safety-only).
+        // It starts with a redeem batch, so it also waits for the router batch cooldown.
         uint256 effectiveCd = _effectiveRebalanceCooldown();
-        if (block.timestamp >= uint256(lastStrategyRebalanceTs) + effectiveCd) {
+        if (
+            block.timestamp >= uint256(lastStrategyRebalanceTs) + effectiveCd
+                && _isBatchCooldownElapsed()
+        ) {
             bool canSR;
             try core.canRebalanceStrategies() returns (bool ok) { canSR = ok; } catch {}
             if (canSR) {
@@ -440,7 +444,7 @@ contract VaultUpkeep is AutomationCompatibleInterface, Ownable {
             try core.realizeForReserveAndOps(maxAmount) {
                 success = true;
             } catch (bytes memory reason) {
-                routerCoolingDown = bytes4(reason) == StrategyRouter.CooldownNotMet.selector;
+                routerCoolingDown = RevertClassifier.isBatchCooldown(reason);
             }
             emit UpkeepPerformed(Op.REALIZE, maxAmount, success);
             if (success) {
@@ -473,9 +477,12 @@ contract VaultUpkeep is AutomationCompatibleInterface, Ownable {
 
         if (op == Op.STRATEGY_REBALANCE) {
             bool success;
+            bool routerCoolingDown;
             try core.rebalanceStrategies() {
                 success = true;
-            } catch {}
+            } catch (bytes memory reason) {
+                routerCoolingDown = RevertClassifier.isBatchCooldown(reason);
+            }
             emit UpkeepPerformed(Op.STRATEGY_REBALANCE, 0, success);
             if (success) {
                 lastStrategyRebalanceTs = uint64(block.timestamp);
@@ -483,7 +490,7 @@ contract VaultUpkeep is AutomationCompatibleInterface, Ownable {
                 _recordSuccess();
             } else {
                 failureCountByOp[Op.STRATEGY_REBALANCE]++;
-                _recordRealFailure();
+                if (!routerCoolingDown) _recordRealFailure();
             }
             return;
         }

@@ -86,7 +86,7 @@ contract VaultUpkeep_Branches is Test {
         _assertProposed(Op.NONE, "then nothing");
     }
 
-    function test_operationsAboveDeploy_ignoreTheRouterCooldown() public {
+    function test_operationsAboveTheStrategies_ignoreTheRouterCooldown() public {
         router.setLastBatchTimestamp(uint64(START));
 
         core.setEpochs(1, 2);
@@ -104,8 +104,34 @@ contract VaultUpkeep_Branches is Test {
         buffer.setCanRebalance(true);
         _assertProposed(Op.REBALANCE, "buffer rebalance inside the cooldown");
         buffer.setCanRebalance(false);
+    }
+
+    function test_strategyRebalance_waitsForTheRouterCooldown() public {
         core.setCanRebalanceStrategies(true);
-        _assertProposed(Op.STRATEGY_REBALANCE, "strategy rebalance inside the cooldown");
+        router.setLastBatchTimestamp(uint64(START));
+
+        vm.warp(START + ROUTER_COOLDOWN - 1);
+        _assertProposed(Op.NONE, "no rebalance one second before the cooldown ends");
+        vm.warp(START + ROUTER_COOLDOWN);
+        _assertProposed(Op.STRATEGY_REBALANCE, "rebalance when the cooldown ends");
+    }
+
+    function test_strategyRebalanceFailure_onTheRouterCooldown_isNotCounted() public {
+        core.setRebalanceRevert(
+            abi.encodeWithSelector(StrategyRouter.CooldownNotMet.selector, 60, ROUTER_COOLDOWN)
+        );
+        _perform(Op.STRATEGY_REBALANCE);
+        assertEq(upkeep.consecutiveFailures(), 0, "the cooldown ends by itself");
+        assertEq(upkeep.failureCountByOp(Op.STRATEGY_REBALANCE), 1, "still recorded");
+        assertEq(upkeep.lastStrategyRebalanceTs(), 0, "the rebalance did not run");
+    }
+
+    function test_strategyRebalanceFailure_countsTowardsTheBackoff() public {
+        core.setRebalanceRevert(
+            abi.encodeWithSelector(StrategyRouter.NavDeltaExceeded.selector, 600, 500)
+        );
+        _perform(Op.STRATEGY_REBALANCE);
+        assertEq(upkeep.consecutiveFailures(), 1);
     }
 
     function test_reconcileBacklogAboveThreshold_precedesEpochFund() public {

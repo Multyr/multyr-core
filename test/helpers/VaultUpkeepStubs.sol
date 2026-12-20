@@ -17,6 +17,7 @@ contract UpkeepCoreStub {
     bool public realizeReverts;
     bytes public realizeRevert;
     bytes public deployRevert;
+    bytes public rebalanceRevert;
 
     function setEpochs(uint256 oldestUnfunded, uint256 current) external {
         oldestUnfundedEpochId = oldestUnfunded;
@@ -61,6 +62,10 @@ contract UpkeepCoreStub {
         deployRevert = reason;
     }
 
+    function setRebalanceRevert(bytes calldata reason) external {
+        rebalanceRevert = reason;
+    }
+
     function canRealizeWithGap() external view returns (bool, uint256) {
         return (gap > 0, gap);
     }
@@ -75,6 +80,10 @@ contract UpkeepCoreStub {
 
     function deployToStrategies(uint256) external view {
         if (deployRevert.length > 0) _revertWith(deployRevert);
+    }
+
+    function rebalanceStrategies() external view {
+        if (rebalanceRevert.length > 0) _revertWith(rebalanceRevert);
     }
 
     function _revertWith(bytes memory reason) private pure {
