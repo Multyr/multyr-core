@@ -34,7 +34,7 @@ abstract contract VaultUpkeepFixture is Test {
 
     address internal alice = makeAddr("alice");
 
-    function setUp() public {
+    function setUp() public virtual {
         vm.warp(1_800_000_000);
         usdc = new ERC20Mock("USDC", "USDC", 6);
         params = new MockParamsProvider();
