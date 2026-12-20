@@ -12,10 +12,12 @@ import {RevertClassifier} from "../libraries/RevertClassifier.sol";
 import {IParamsProvider} from "../../interfaces/IParamsProvider.sol";
 import {IBufferManager} from "../../interfaces/IBufferManager.sol";
 import {IStrategyRouter} from "../../interfaces/IStrategyRouter.sol";
+import {IRouterExitRedeem} from "../../interfaces/IRouterExitRedeem.sol";
 import {IIncentives} from "../../interfaces/IIncentives.sol";
 import {IIncentivesEngine} from "../../interfaces/IIncentivesEngine.sol";
 import {ICoreVault} from "../../interfaces/ICoreVault.sol";
 import {ExitEngineLib} from "../libraries/ExitEngineLib.sol";
+import {ExitRedeemLib} from "../libraries/ExitRedeemLib.sol";
 import {EpochQueueStorage} from "./EpochedQueueModule.sol";
 import {
     FixedMaturityStorage,
@@ -555,9 +557,44 @@ contract ERC4626Module {
 
         try r.executeRedeemBatch(plan) {}
         catch (bytes memory reason) {
-            if (RevertClassifier.isCritical(reason)) {
-                assembly { revert(add(reason, 32), mload(reason)) }
+            if (RevertClassifier.isBatchCooldown(reason)) {
+                _redeemInsideCooldown(r, plan, needed);
+            } else {
+                _bubbleCritical(reason);
             }
+        }
+    }
+
+    /// @dev Redeems what the exit needs while the router's batch cooldown is open: `needed` plus the cash
+    ///      reserved for funded claims, which the exit may not spend. Only the part of the plan that covers it
+    ///      runs, leg by leg in the caller's order, and no leg is trimmed to less than the smallest ask.
+    function _redeemInsideCooldown(
+        IStrategyRouter r,
+        IStrategyRouter.Pull[] calldata plan,
+        uint256 needed
+    ) private {
+        uint256 required = needed + EpochQueueStorage.layout().reservedForClaims;
+        uint256 remaining = ExitRedeemLib.askFor(required, _asset());
+        uint256 minAsk = ExitRedeemLib.minAsk(_asset());
+        IStrategyRouter.Pull[] memory legs = new IStrategyRouter.Pull[](plan.length);
+        uint256 count;
+        for (; count < plan.length && remaining > 0; ++count) {
+            uint256 take = remaining > minAsk ? remaining : minAsk;
+            if (take > plan[count].amount) take = plan[count].amount;
+            legs[count] = IStrategyRouter.Pull({strat: plan[count].strat, amount: take});
+            remaining = remaining > take ? remaining - take : 0;
+        }
+        assembly { mstore(legs, count) }
+
+        try IRouterExitRedeem(address(r)).executeExitRedeem(legs, required) {}
+        catch (bytes memory reason) {
+            _bubbleCritical(reason);
+        }
+    }
+
+    function _bubbleCritical(bytes memory reason) private pure {
+        if (RevertClassifier.isCritical(reason)) {
+            assembly { revert(add(reason, 32), mload(reason)) }
         }
     }
 

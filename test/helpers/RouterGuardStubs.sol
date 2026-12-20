@@ -88,7 +88,8 @@ contract RouterOracleStub {
 }
 
 /// @title LossyStrategyStub
-/// @notice Strategy stand-in that delivers less than it is asked for, or nothing, as set by the test.
+/// @notice Strategy stand-in that delivers less than it is asked for, or nothing, as set by the test. What it
+///         does not deliver is lost, except the retained units, which stay in it.
 contract LossyStrategyStub {
     address public immutable asset;
     uint256 public lossBps;
@@ -96,6 +97,9 @@ contract LossyStrategyStub {
     bool public frozen;
     bool public paused;
     bool public depositsDisabled;
+    bool public unvaluedOnceWithdrawn;
+    bool public unvalued;
+    uint256 public retainedUnits;
 
     constructor(address asset_) {
         asset = asset_;
@@ -117,7 +121,16 @@ contract LossyStrategyStub {
         paused = on;
     }
 
+    function setRetainedUnits(uint256 units) external {
+        retainedUnits = units;
+    }
+
+    function setUnvaluedOnceWithdrawn(bool on) external {
+        unvaluedOnceWithdrawn = on;
+    }
+
     function totalAssets() external view returns (uint256) {
+        require(!unvalued, "unvalued");
         return IERC20(asset).balanceOf(address(this));
     }
 
@@ -129,6 +142,8 @@ contract LossyStrategyStub {
         require(!frozen, "frozen");
         uint256 held = IERC20(asset).balanceOf(address(this));
         if (amount > held) amount = held;
+        amount = amount > retainedUnits ? amount - retainedUnits : 0;
+        unvalued = unvaluedOnceWithdrawn;
         uint256 lost = amount * lossBps / 10_000 + lossUnits;
         delivered = amount - lost;
         IERC20(asset).transfer(address(0xdead), lost);
